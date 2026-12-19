@@ -1,0 +1,26 @@
+# Local Python environment and bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime data: may contain local account, match, path or screenshot information
+logs/
+config/
+docs/
+tools/
+/scripts/admin_readonly_probe.ps1
+
+# Local packaging output / secrets / editor files
+dist/
+build/
+*.spec
+*.exe
+*.log
+*.tmp
+.env
+.env.*
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

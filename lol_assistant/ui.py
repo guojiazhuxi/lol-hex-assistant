@@ -1,0 +1,815 @@
+"""Windows 置顶的「海克斯助手」外观与状态渲染（Tkinter，仅本地）。"""
+from __future__ import annotations
+
+import logging
+import queue
+import time
+import tkinter as tk
+from pathlib import Path
+from typing import Any
+
+from .context import ContextAdvice, analyze_context
+from .live_client import GameInfo
+from .loadout import LoadoutAdvice, PlannedItem, build_loadout
+from .meta import BuildPlan, ChampionBundle, MetaRepository, RankedAugment, pct
+from .reroll import RerollAdvice, assess_reroll
+from .state import OfferInfo, SharedState
+from .window_settings import (CONFIG_FILE, DEFAULT_POSITION, clamp_position, fit_window_position,
+                              load_position, save_position)
+
+BG = "#0B1220"
+PANEL = "#121C2E"
+PANEL_LIGHT = "#18253A"
+BORDER = "#2A3A54"
+GOLD = "#F3C969"
+GOLD_DARK = "#2A1E0B"
+REROLL = "#FFAA61"
+REROLL_DARK = "#2A170B"
+CYAN = "#78D7FF"
+TEXT = "#F3F6FC"
+MUTED = "#93A4BE"
+SUBTLE = "#B9C7DC"
+GREEN = "#6EE7A8"
+WIDTH = 464
+FONT = "Microsoft YaHei UI"
+
+
+def _font(size: int, weight: str = "normal") -> tuple[str, int, str]:
+    return (FONT, size, weight)
+
+
+def _offset(value: int) -> str:
+    """Tk geometry 的带符号偏移：正数 +24，负数 -24。"""
+    return f"+{value}" if value >= 0 else str(value)
+
+
+class CoachWindow:
+    def __init__(
+        self,
+        root: tk.Tk,
+        meta: MetaRepository,
+        shared: SharedState,
+        logger: logging.Logger,
+        *,
+        always_show: bool = False,
+        position: tuple[int, int] | None = None,
+        persist_position: bool = True,
+        position_file: Path | str = CONFIG_FILE,
+    ):
+        self.root = root
+        self.meta = meta
+        self.shared = shared
+        self.logger = logger
+        self._offer_history: tuple[OfferInfo, ...] = ()
+        self.always_show = always_show
+        self.persist_position = persist_position and not always_show
+        self.position_file = Path(position_file)
+        if position is None:
+            position = load_position(self.position_file) or DEFAULT_POSITION
+        self.pos = list(clamp_position(int(position[0]), int(position[1])))
+        self.display_pos = list(self.pos)
+        self.collapsed = False
+        self.visible = False
+        self._last_rev = -1
+        self._last_active = False
+        self._last_topmost = 0.0
+        self._drag: tuple[int, int, int, int] | None = None
+        self._stopped = False
+        self._auto_status = "待机"
+        self._ui_actions: queue.Queue = queue.Queue()
+        self.tray_force_hidden = False
+        self.manual_show = False
+        self.visibility_callback = None
+        self._taskbar_hwnd = 0
+        self._taskbar_ready = False
+        self._self_iconified = False
+        self._user_minimized = False
+
+        self.root.title("海克斯助手")
+        self.root.overrideredirect(True)
+        self.root.configure(bg=BORDER)
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-alpha", 0.985)
+        except tk.TclError:
+            pass
+        self.outer = tk.Frame(self.root, bg=BORDER)
+        self.outer.pack(fill="both", expand=True)
+        self.surface = tk.Frame(self.outer, bg=BG)
+        self.surface.pack(fill="both", expand=True, padx=1, pady=1)
+        self._enable_taskbar_entry()
+        self.root.withdraw()
+        self.root.after(120, self._minimize_initial_to_taskbar)
+        self.root.after(80, self._tick)
+
+    # ---------- lifecycle ----------
+    def _enable_taskbar_entry(self) -> None:
+        """保留无边框外观，但让同一个浮窗成为正常任务栏按钮（不是另开窗口）。"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            self.root.update_idletasks()
+            hwnd = int(self.root.wm_frame(), 16)
+            user32 = ctypes.windll.user32
+            get_long = user32.GetWindowLongPtrW
+            get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_long.restype = ctypes.c_ssize_t
+            set_long = user32.SetWindowLongPtrW
+            set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_long.restype = ctypes.c_ssize_t
+            # 去掉工具窗口样式、强制作为应用窗口；增加最小化/系统菜单能力。
+            ex = int(get_long(hwnd, -20))
+            ex = (ex & ~0x00000080) | 0x00040000
+            set_long(hwnd, -20, ex)
+            style = int(get_long(hwnd, -16))
+            set_long(hwnd, -16, style | 0x00020000 | 0x00080000)
+            user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, 0x37)
+            self._taskbar_hwnd = hwnd
+            self.logger.info("ui: taskbar entry attached to overlay hwnd=%s", hwnd)
+        except Exception as exc:
+            self.logger.warning("ui: taskbar entry unavailable: %s", type(exc).__name__)
+
+    def _native_iconic(self) -> bool:
+        if not self._taskbar_hwnd:
+            return False
+        try:
+            import ctypes
+            return bool(ctypes.windll.user32.IsIconic(self._taskbar_hwnd))
+        except Exception:
+            return False
+
+    def _native_minimize(self) -> bool:
+        if not self._taskbar_hwnd:
+            return False
+        try:
+            import ctypes
+            # SW_MINIMIZE=6：按原生窗口最小化，任务栏保留按钮。
+            return bool(ctypes.windll.user32.ShowWindow(self._taskbar_hwnd, 6))
+        except Exception:
+            return False
+
+    def _notify_visibility(self) -> None:
+        callback = self.visibility_callback
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _minimize_initial_to_taskbar(self) -> None:
+        if self._stopped or self._taskbar_ready or self.visible:
+            return
+        try:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self._native_minimize()
+            self._taskbar_ready = True
+            self._self_iconified = True
+            self.visible = False
+        except tk.TclError:
+            pass
+
+    def _sync_native_minimize_state(self) -> None:
+        """任务栏点击最小化/恢复由Windows直接改窗口状态，这里同步逻辑状态。"""
+        if not self._taskbar_ready:
+            return
+        iconic = self._native_iconic()
+        if self.visible and iconic:
+            # 用户通过任务栏把可见浮窗最小化：保持最小化，不自动弹回。
+            self.visible = False
+            self._self_iconified = False
+            self._user_minimized = True
+            self._notify_visibility()
+        elif not self.visible and not iconic and (self._self_iconified or self._user_minimized):
+            # 用户点任务栏按钮恢复了最小化窗口：直接作为浮窗显示。
+            self.visible = True
+            self._self_iconified = False
+            self._user_minimized = False
+            self.manual_show = True
+            self.tray_force_hidden = False
+            self._last_rev = -1
+            self._notify_visibility()
+
+    def close(self) -> None:
+        self._stopped = True
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def post_action(self, action) -> None:
+        """托盘线程只投递动作，由Tk主线程的下一次tick执行。"""
+        self._ui_actions.put(action)
+
+    def toggle_from_tray(self) -> None:
+        if self.visible:
+            self.tray_force_hidden = True
+            self.manual_show = False
+            self._hide()
+        else:
+            self.tray_force_hidden = False
+            self.manual_show = True
+            self._last_rev = -1
+            self._show()
+
+    def _hide(self) -> None:
+        if self.visible:
+            if not self._native_minimize():
+                try:
+                    self.root.withdraw()
+                except tk.TclError:
+                    pass
+            self.visible = False
+            self._self_iconified = True
+            self._user_minimized = False
+            self._taskbar_ready = True
+            self._notify_visibility()
+
+    def _show(self) -> None:
+        if not self.visible:
+            self.root.deiconify()
+            if self._taskbar_hwnd and self._native_iconic():
+                try:
+                    import ctypes
+                    ctypes.windll.user32.ShowWindow(self._taskbar_hwnd, 9)  # SW_RESTORE
+                except Exception:
+                    pass
+            self.root.attributes("-topmost", True)
+            self.visible = True
+            self._taskbar_ready = True
+            self._self_iconified = False
+            self._user_minimized = False
+            self._notify_visibility()
+        self.root.lift()
+
+    def _tick(self) -> None:
+        if self._stopped:
+            return
+        try:
+            while True:
+                action = self._ui_actions.get_nowait()
+                try:
+                    action()
+                except Exception:
+                    self.logger.exception("ui action failed")
+                if self._stopped:
+                    return
+        except queue.Empty:
+            pass
+        self._sync_native_minimize_state()
+        try:
+            rev, game, offer, vision, _, selected_ids, last_offer, auto_status, offer_history = self.shared.snapshot()
+            self._auto_status = auto_status
+            self._offer_history = offer_history
+            normal_active = bool(game.in_game or game.phase == "champ_select" or self.always_show)
+            active = bool((normal_active or self.manual_show) and not self.tray_force_hidden)
+            if active and not self._user_minimized:
+                was_visible = self.visible
+                if not was_visible:
+                    self.collapsed = False
+                    self._show()
+                if not self._last_active:
+                    # 新的一局：强制展开并刷新一次。
+                    self.collapsed = False
+                    rev = -1
+                if offer is not None and self.collapsed:
+                    self.collapsed = False
+                    rev = -1
+                if rev != self._last_rev:
+                    self._render(game, offer, vision, selected_ids, last_offer)
+                    self._last_rev = rev
+                now = time.monotonic()
+                if now - self._last_topmost > 1.5:
+                    try:
+                        self.root.attributes("-topmost", True)
+                    except tk.TclError:
+                        pass
+                    self._last_topmost = now
+                self._last_active = True
+            else:
+                if self.visible:
+                    self._hide()
+                self._last_active = False
+                self._last_rev = -2
+            self._last_active = active
+        except Exception:
+            self.logger.exception("ui tick failed")
+        if not self._stopped:
+            self.root.after(90, self._tick)
+
+    def _apply_geometry(self) -> None:
+        self.root.update_idletasks()
+        h = max(56, self.surface.winfo_reqheight() + 2)
+        self.display_pos = list(fit_window_position(self.pos[0], self.pos[1], h))
+        self.root.geometry(f"{WIDTH}x{h}{_offset(self.display_pos[0])}{_offset(self.display_pos[1])}")
+        self.root.update_idletasks()
+
+    # ---------- dragging / buttons ----------
+    def _drag_start(self, event) -> None:
+        self._drag = (event.x_root, event.y_root, self.display_pos[0], self.display_pos[1])
+
+    def _drag_move(self, event) -> None:
+        if not self._drag:
+            return
+        x0, y0, px, py = self._drag
+        nx = px + event.x_root - x0
+        ny = py + event.y_root - y0
+        # 允许跨屏拖动，但不要把标题栏拖到屏幕最上方之外而无法抓回。
+        nx, ny = fit_window_position(nx, ny, max(56, self.root.winfo_height()))
+        self.pos = [nx, ny]
+        self.display_pos = [nx, ny]
+        self.root.geometry(f"{_offset(nx)}{_offset(ny)}")
+
+    def _drag_end(self, _event=None) -> None:
+        if self._drag and self.persist_position:
+            _, _, old_x, old_y = self._drag
+            if (self.display_pos[0], self.display_pos[1]) != (old_x, old_y):
+                ok = save_position(self.display_pos[0], self.display_pos[1], self.position_file)
+                if ok:
+                    self.logger.info("ui: position saved x=%s y=%s", self.display_pos[0], self.display_pos[1])
+                else:
+                    self.logger.warning("ui: position save failed")
+        self._drag = None
+
+    def _bind_drag(self, widget) -> None:
+        widget.bind("<ButtonPress-1>", self._drag_start)
+        widget.bind("<B1-Motion>", self._drag_move)
+        widget.bind("<ButtonRelease-1>", self._drag_end)
+
+    def _toggle_collapse(self) -> None:
+        self.collapsed = not self.collapsed
+        self._last_rev = -1
+
+    # ---------- small builders ----------
+    def _label(self, parent, text: str, *, size: int = 10, weight: str = "normal", fg: str = TEXT,
+               bg: str = BG, **kw) -> tk.Label:
+        return tk.Label(parent, text=text, font=_font(size, weight), fg=fg, bg=bg, **kw)
+
+    def _button(self, parent, text: str, command, **kw) -> tk.Label:
+        lab = tk.Label(parent, text=text, font=_font(11), fg=MUTED, bg=BG, cursor="hand2",
+                       padx=6, pady=1, **kw)
+        lab.bind("<Button-1>", lambda _e: command())
+        lab.bind("<Enter>", lambda _e: lab.configure(fg=TEXT))
+        lab.bind("<Leave>", lambda _e: lab.configure(fg=MUTED))
+        return lab
+
+    def _section_header(self, parent, title: str, subtitle: str = "", bg: str = BG) -> tk.Frame:
+        row = tk.Frame(parent, bg=bg)
+        self._label(row, title, size=11, weight="bold", fg=TEXT, bg=bg).pack(side="left")
+        if subtitle:
+            self._label(row, subtitle, size=9, fg=MUTED, bg=bg).pack(side="right")
+        return row
+
+    def _status_chip(self, parent, text: str, fg: str, bg: str) -> tk.Label:
+        return tk.Label(parent, text=text, font=_font(9, "bold"), fg=fg, bg=bg, padx=9, pady=3)
+
+    # ---------- render ----------
+    def _render(self, game: GameInfo, offer: OfferInfo | None, vision: str,
+                selected_ids: tuple[int, ...] = (), last_offer: OfferInfo | None = None) -> None:
+        for child in self.surface.winfo_children():
+            child.destroy()
+        self.outer.configure(bg=GOLD if offer else BORDER)
+        self.surface.configure(bg=BG)
+        bundle = self.meta.champion(game.champion_id) if game.champion_id is not None else None
+        top = tk.Frame(self.surface, bg=BG)
+        top.pack(fill="x", padx=18, pady=(12, 0))
+        brand = self._label(top, "◆ 海克斯助手", size=11, weight="bold", fg=GOLD)
+        brand.pack(side="left")
+        self._bind_drag(top)
+        self._bind_drag(brand)
+        close_btn = self._button(top, "✕", self.close)
+        close_btn.pack(side="right", padx=(0, 0))
+        collapse_btn = self._button(top, "＋" if self.collapsed else "－", self._toggle_collapse)
+        collapse_btn.pack(side="right", padx=(0, 4))
+
+        if self.collapsed:
+            status = f"{bundle.name} · 对局监控中" if bundle else "对局监控中"
+            if offer:
+                status = "海克斯已弹出"
+            self._label(top, f"  {status}", size=9, fg=SUBTLE).pack(side="left")
+            self._apply_geometry()
+            return
+
+        if offer:
+            self._status_chip(top, "◆ 海克斯已弹出", GOLD, GOLD_DARK).pack(side="right", padx=(0, 10))
+        elif game.in_game:
+            self._status_chip(top, "● 对局监控中", GREEN, "#123428").pack(side="right", padx=(0, 10))
+        elif game.phase == "champ_select":
+            self._status_chip(top, "● 选人阶段", "#8BD5FF", "#12304A").pack(side="right", padx=(0, 10))
+        else:
+            self._status_chip(top, "● 待命中", SUBTLE, PANEL_LIGHT).pack(side="right", padx=(0, 10))
+
+        if bundle is not None:
+            self._render_hero(bundle, offer is not None, game)
+        elif game.in_game:
+            self._render_unknown_hero()
+
+        loadout = (build_loadout(self.meta, bundle, selected_ids, game.enemies, own_item_ids=game.own_item_ids)
+                   if bundle is not None else None)
+        advice = loadout.context if loadout is not None else analyze_context(self.meta, None, game.enemies) if game.enemies else None
+        if offer is not None:
+            self._render_offer(bundle, offer, advice, loadout, selected_ids)
+        elif bundle is not None:
+            self._render_game_plan(bundle, advice, loadout, selected_ids, last_offer,
+                                   from_lcu=(game.phase == "champ_select"))
+        else:
+            self._render_idle()
+        self._apply_geometry()
+
+    def _render_hero(self, bundle: ChampionBundle, offer_mode: bool, game: GameInfo) -> None:
+        wrap = tk.Frame(self.surface, bg=BG)
+        wrap.pack(fill="x", padx=18, pady=(10, 8))
+        left = tk.Frame(wrap, bg=BG)
+        left.pack(side="left", fill="x", expand=True)
+        name_row = tk.Frame(left, bg=BG)
+        name_row.pack(anchor="w")
+        name = self._label(name_row, bundle.name, size=22, weight="bold", fg=TEXT)
+        name.pack(side="left")
+        self._bind_drag(name_row)
+        self._bind_drag(name)
+        self._label(left, bundle.title or bundle.alias, size=9, fg=MUTED).pack(anchor="w", pady=(0, 0))
+        right = tk.Frame(wrap, bg=PANEL_LIGHT)
+        right.pack(side="right", anchor="n", pady=(4, 0))
+        tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4", 5: "T5"}.get(bundle.stats.get("tier"), "")
+        wr = bundle.stats.get("winRate")
+        bits = []
+        if tier:
+            bits.append(tier)
+        if wr is not None:
+            bits.append(f"胜率 {pct(wr)}")
+        if bits:
+            self._label(right, " · ".join(bits), size=9, weight="bold", fg=GOLD, bg=PANEL_LIGHT,
+                        padx=10, pady=5).pack()
+        line = tk.Frame(self.surface, bg=BORDER, height=1)
+        line.pack(fill="x", padx=18, pady=(0, 8 if offer_mode else 10))
+
+    def _render_unknown_hero(self) -> None:
+        tk.Frame(self.surface, bg=BORDER, height=1).pack(fill="x", padx=18, pady=(10, 6))
+        box = tk.Frame(self.surface, bg=BG)
+        box.pack(fill="x", padx=20, pady=4)
+        self._label(box, "正在识别本局英雄…", size=15, weight="bold").pack(anchor="w")
+        self._label(box, "已连接本地实时接口，正在等待英雄数据。", size=9, fg=MUTED).pack(anchor="w", pady=(4, 0))
+
+    def _render_idle(self) -> None:
+        body = tk.Frame(self.surface, bg=BG)
+        body.pack(fill="x", padx=20, pady=(16, 18))
+        self._label(body, "等待开局", size=20, weight="bold").pack(anchor="w")
+        self._label(body, "进入海克斯大乱斗后会自动出现，无需切屏。", size=10, fg=SUBTLE).pack(anchor="w", pady=(4, 12))
+        for n, text in (
+            ("01", "自动读取你本局使用的英雄"),
+            ("02", "卡牌弹出时识别三选一 / 四选一"),
+            ("03", "按本命适配榜排序，并同步展示出装"),
+        ):
+            row = tk.Frame(body, bg=BG)
+            row.pack(fill="x", pady=2)
+            self._label(row, n, size=9, weight="bold", fg=GOLD).pack(side="left", padx=(0, 10))
+            self._label(row, text, size=10, fg=SUBTLE).pack(side="left")
+        self._label(body, "只读屏幕与 Riot 本地接口 · 不点击游戏、不读取内存", size=8, fg=MUTED).pack(anchor="w", pady=(12, 0))
+
+    # ---------- normal game view ----------
+    def _render_game_plan(self, bundle: ChampionBundle, advice: ContextAdvice | None = None,
+                          loadout: LoadoutAdvice | None = None, selected_ids: tuple[int, ...] = (),
+                          last_offer: OfferInfo | None = None, from_lcu: bool = False) -> None:
+        body = tk.Frame(self.surface, bg=BG)
+        body.pack(fill="x", padx=18, pady=(0, 12))
+        prefix = "已从选人识别英雄 · " if from_lcu else ""
+        row = self._section_header(body, "推荐海克斯", f"{prefix}本命适配 Top 5")
+        row.pack(fill="x", pady=(0, 5))
+        rows = self.meta.top_augments(bundle.id, limit=5)
+        if not rows:
+            self._label(body, "该英雄的统计暂未收录。", size=10, fg=MUTED).pack(anchor="w", pady=6)
+        for i, aug in enumerate(rows, 1):
+            self._top_row(body, i, aug).pack(fill="x", pady=2)
+        if loadout is not None:
+            self._render_loadout(body, loadout, selected_ids, last_offer, offer_mode=False)
+        if advice is not None:
+            self._render_context_summary(body, advice)
+        footer = self._label(
+            self.surface,
+            f"{self.meta.data_footer()} · 对局中弹出卡牌时自动给出选择建议",
+            size=8, fg=MUTED,
+        )
+        footer.pack(pady=(2, 10))
+
+    def _top_row(self, parent, index: int, aug: RankedAugment) -> tk.Frame:
+        bg = PANEL
+        row = tk.Frame(parent, bg=bg)
+        bar = tk.Frame(row, bg=aug.rarity_fg, width=3, height=28)
+        bar.pack(side="left", fill="y")
+        bar.pack_propagate(False)
+        self._label(row, f"{index}", size=10, weight="bold", fg=GOLD if index == 1 else MUTED, bg=bg,
+                    width=2).pack(side="left", padx=(7, 3), pady=4)
+        self._label(row, aug.name, size=10, weight="bold", fg=TEXT, bg=bg).pack(side="left", pady=5)
+        self._label(row, aug.rarity_label, size=8, weight="bold", fg=aug.rarity_fg, bg=aug.rarity_bg,
+                    padx=5, pady=1).pack(side="left", padx=(7, 0), pady=5)
+        bits = []
+        if aug.rank is not None:
+            bits.append(f"#{aug.rank}")
+        if aug.win_rate is not None:
+            bits.append(f"胜 {pct(aug.win_rate)}")
+        if aug.pick_rate is not None:
+            bits.append(f"选 {pct(aug.pick_rate)}")
+        self._label(row, " · ".join(bits), size=8, fg=SUBTLE, bg=bg).pack(side="right", padx=(3, 8), pady=5)
+        return row
+
+    def _mark_selected(self, aug_id: int) -> None:
+        if self.shared.select_augment(aug_id):
+            self.logger.info("ui: augment selected id=%s", aug_id)
+
+    def _remove_selected(self, aug_id: int) -> None:
+        if self.shared.remove_selected(aug_id):
+            self.logger.info("ui: augment selection removed id=%s", aug_id)
+
+    def _chip_button(self, parent, text: str, command, *, bg: str, fg: str, size: int = 9) -> tk.Label:
+        lab = tk.Label(parent, text=text, font=_font(size, "bold"), fg=fg, bg=bg, padx=8, pady=3, cursor="hand2")
+        lab.bind("<Button-1>", lambda _e: command())
+        return lab
+
+    def _render_selected_area(self, parent, selected_ids: tuple[int, ...], last_offer: OfferInfo | None,
+                              offer_mode: bool) -> None:
+        title_row = tk.Frame(parent, bg=BG)
+        title_row.pack(fill="x", pady=(10, 3))
+        self._label(title_row, "本局已选海克斯", size=10, weight="bold", fg=GREEN, bg=BG).pack(side="left")
+        if selected_ids:
+            self._label(title_row, f"已记录 {len(selected_ids)} 个 · 点 ✕ 可撤销", size=8, fg=MUTED, bg=BG).pack(side="right")
+        auto_text = self._auto_status or "待机"
+        if auto_text.startswith("自动识别：") or auto_text.startswith("腾讯日志已"):
+            auto_color = "#F2C17D" if any(x in auto_text for x in ("未收到", "映射失败", "断开", "未出现")) else GREEN
+        elif any(x in auto_text for x in ("不可用", "断开", "失败", "未出现")):
+            auto_color = "#F2C17D"
+        else:
+            auto_color = MUTED
+        self._label(parent, "● " + auto_text, size=8, fg=auto_color, bg=BG).pack(anchor="w", pady=(0, 2))
+        if selected_ids:
+            for aid in selected_ids:
+                aug = self.meta.augments_by_id.get(aid)
+                nm = aug.get("name", f"#{aid}") if aug else f"#{aid}"
+                row = tk.Frame(parent, bg=BG)
+                row.pack(fill="x", pady=1)
+                chip = self._chip_button(row, f"✓ {nm}   ✕", lambda a=aid: self._remove_selected(a),
+                                         bg="#15372F", fg="#B4F5D3", size=9)
+                chip.pack(side="left")
+        else:
+            hint = ("还没有记录。弹出卡牌时点卡片右侧「我选了这张」，六件推荐会立即随它重算。"
+                    if offer_mode else "还没有记录。卡牌弹出时点「我选了这张」，也可从下方历史候选或手动补记。")
+            self._label(parent, hint, size=8, fg=SUBTLE, bg=BG, wraplength=WIDTH - 40, justify="left").pack(anchor="w", pady=(0, 2))
+        if offer_mode:
+            return
+        # 按实际轮次列出所有“整轮都还没有记录”的候选，供玩家直接点选。
+        round_names = ["第一轮", "第二轮", "第三轮", "第四轮", "第五轮", "第六轮",
+                       "第七轮", "第八轮", "第九轮", "第十轮", "第十一轮", "第十二轮"]
+        for round_index, off in enumerate(self._offer_history):
+            if any(aid in selected_ids for aid in off.ids):
+                continue
+            label = round_names[round_index] if round_index < len(round_names) else f"第{round_index + 1}轮"
+            self._label(parent, f"{label}还没记录？点选你实际拿到的那张：", size=8, fg=GOLD, bg=BG).pack(anchor="w", pady=(4, 1))
+            row = tk.Frame(parent, bg=BG)
+            row.pack(fill="x")
+            for aid in off.ids:
+                aug = self.meta.augments_by_id.get(aid)
+                nm = aug.get("name", f"#{aid}") if aug else f"#{aid}"
+                btn = self._chip_button(row, f"＋ {nm}", lambda a=aid: self._mark_selected(a),
+                                        bg=PANEL_LIGHT, fg=SUBTLE, size=8)
+                btn.pack(side="left", padx=(0, 4), pady=1)
+
+    def _render_loadout(self, parent, loadout: LoadoutAdvice, selected_ids: tuple[int, ...],
+                        last_offer: OfferInfo | None, offer_mode: bool) -> None:
+        """一个框里给出本局六件：统计核心/鞋 + 已选海克斯路线 + 敌方针对装。"""
+        self._render_selected_area(parent, selected_ids, last_offer, offer_mode)
+        title_row = tk.Frame(parent, bg=BG)
+        title_row.pack(fill="x", pady=(8, 4))
+        self._label(title_row, "本局推荐出装", size=11, weight="bold", fg=TEXT, bg=BG).pack(side="left")
+        self._label(title_row, f"6格 · {loadout.style_label}", size=9, fg=CYAN, bg=BG).pack(side="right")
+        box_bg = "#101A2B"
+        box = tk.Frame(parent, bg=box_bg, highlightbackground="#36506F", highlightthickness=1)
+        box.pack(fill="x")
+        inner = tk.Frame(box, bg=box_bg)
+        inner.pack(fill="x", padx=12, pady=8)
+        if loadout.adjusted:
+            if loadout.purchase_signals and loadout.evidence_text:
+                cause = "已购装备与已选海克斯"
+            elif loadout.purchase_signals:
+                cause = "已购装备"
+            else:
+                cause = "已选海克斯"
+            self._label(inner, f"◆ 已按{cause}调整路线：{loadout.baseline_label} → {loadout.style_label}",
+                        size=8, weight="bold", fg=REROLL, bg=box_bg,
+                        wraplength=WIDTH - 62, justify="left").pack(anchor="w", pady=(0, 1))
+            if loadout.purchase_signals:
+                self._label(inner, "装备依据：" + "；".join(loadout.purchase_signals[:2]), size=8,
+                            fg=CYAN, bg=box_bg, wraplength=WIDTH - 62,
+                            justify="left").pack(anchor="w", pady=(0, 1))
+        elif loadout.purchase_signals:
+            self._label(inner, f"已购装备倾向：{'；'.join(loadout.purchase_signals[:2])}；沿用「{loadout.style_label}」",
+                        size=8, fg=GREEN, bg=box_bg, wraplength=WIDTH - 62,
+                        justify="left").pack(anchor="w", pady=(0, 1))
+        elif loadout.evidence_text:
+            self._label(inner, f"已选海克斯倾向：{loadout.evidence_text}；沿用「{loadout.style_label}」",
+                        size=8, fg=GREEN, bg=box_bg).pack(anchor="w", pady=(0, 1))
+        elif selected_ids:
+            self._label(inner, f"已选海克斯未触发路线变化，沿用「{loadout.style_label}」",
+                        size=8, fg=MUTED, bg=box_bg).pack(anchor="w", pady=(0, 1))
+        for line in loadout.synergy_lines:
+            self._label(inner, "◆ 装备联动优先级↑ " + line, size=8, weight="bold", fg="#E8B4FF",
+                        bg=box_bg, wraplength=WIDTH - 62, justify="left").pack(anchor="w", pady=(1, 0))
+
+        source_colors = {"核心": GOLD, "鞋子": CYAN, "针对": REROLL, "补装": SUBTLE, "已有": GREEN,
+                         "联动": "#E8B4FF", "命运": "#FF8FD8"}
+        for idx, item in enumerate(loadout.items, 1):
+            row = tk.Frame(inner, bg=box_bg)
+            row.pack(fill="x", pady=1)
+            self._label(row, f"{idx}", size=9, weight="bold", fg=source_colors.get(item.source, SUBTLE),
+                        bg=box_bg, width=2).pack(side="left")
+            self._label(row, item.name, size=9, weight="bold", fg=TEXT, bg=box_bg).pack(side="left")
+            self._label(row, item.source_text, size=8, fg=source_colors.get(item.source, SUBTLE),
+                        bg=PANEL_LIGHT, padx=5, pady=1).pack(side="left", padx=(7, 0))
+            if item.source in {"针对", "联动"} and item.early:
+                self._label(row, item.early, size=8, fg=MUTED, bg=box_bg).pack(side="right")
+            if item.source in {"针对", "联动", "命运"} and item.why:
+                self._label(inner, "　" + item.why, size=8, fg="#B8C6D9", bg=box_bg,
+                            wraplength=WIDTH - 68, justify="left").pack(anchor="w")
+        if loadout.alternatives:
+            alt_bits = []
+            for alt in loadout.alternatives:
+                if alt.source == "针对" and alt.tag:
+                    alt_bits.append(f"{alt.name}（针对{alt.tag}）")
+                else:
+                    alt_bits.append(alt.name)
+            self._label(inner, "备选/可替换：" + " · ".join(alt_bits), size=8, fg=MUTED, bg=box_bg,
+                        wraplength=WIDTH - 62, justify="left").pack(anchor="w", pady=(5, 0))
+        for note in loadout.notes:
+            self._label(inner, note, size=8, fg="#F2C17D", bg=box_bg, wraplength=WIDTH - 62,
+                        justify="left").pack(anchor="w", pady=(4, 0))
+        extras = []
+        if loadout.spells:
+            extras.append("召唤师技能 " + " + ".join(loadout.spells))
+        if loadout.skill_text:
+            extras.append("加点 " + loadout.skill_text)
+        if extras:
+            self._label(inner, " · ".join(extras), size=8, fg=SUBTLE, bg=box_bg).pack(anchor="w", pady=(5, 0))
+
+    def _render_context_summary(self, parent, advice: ContextAdvice) -> None:
+        """威胁画像与判断依据；具体针对装已经并入上面的本局六件。"""
+        if advice.enemy_count <= 0:
+            return
+        bg = "#0F1B2D"
+        box = tk.Frame(parent, bg=bg, highlightbackground="#29405C", highlightthickness=1)
+        box.pack(fill="x", pady=(9, 0))
+        inner = tk.Frame(box, bg=bg)
+        inner.pack(fill="x", padx=12, pady=8)
+        title_row = tk.Frame(inner, bg=bg)
+        title_row.pack(fill="x")
+        self._label(title_row, "阵容研判依据", size=10, weight="bold", fg=CYAN, bg=bg).pack(side="left")
+        self._label(title_row, f"敌方 {advice.enemy_count} 人 · 规则估算", size=8, fg=MUTED, bg=bg).pack(side="right")
+        self._label(inner, advice.summary, size=8, fg=SUBTLE, bg=bg, wraplength=WIDTH - 62,
+                    justify="left").pack(anchor="w", pady=(4, 0))
+        if advice.threat_lines:
+            self._label(inner, "  ·  ".join(advice.threat_lines), size=8, fg="#F2C17D", bg=bg,
+                        wraplength=WIDTH - 62, justify="left").pack(anchor="w", pady=(3, 0))
+        for note in advice.notes:
+            self._label(inner, "提示：" + note, size=8, fg="#F2C17D", bg=bg, wraplength=WIDTH - 62,
+                        justify="left").pack(anchor="w", pady=(3, 0))
+
+    # ---------- live augment offer view ----------
+    def _render_offer(self, bundle: ChampionBundle | None, offer: OfferInfo,
+                      advice: ContextAdvice | None = None, loadout: LoadoutAdvice | None = None,
+                      selected_ids: tuple[int, ...] = ()) -> None:
+        body = tk.Frame(self.surface, bg=BG)
+        body.pack(fill="x", padx=18, pady=(0, 0))
+        ranked = self.meta.rank_offer_for_champion(bundle.id if bundle else None, list(offer.names))
+        if not ranked:
+            self._label(body, "检测到候选，但暂未匹配到统计，请看清游戏内卡牌。", size=10, fg=GOLD,
+                        wraplength=WIDTH - 40, justify="left").pack(anchor="w", pady=10)
+            return
+        best = ranked[0]
+        reroll = assess_reroll(bundle.name if bundle else "", ranked, offer.detected_count)
+        reroll_mode = reroll.is_reroll
+        accent = REROLL if reroll_mode else GOLD
+        accent_fg = "#231305" if reroll_mode else "#1D1607"
+        accent_sub = "#48280D" if reroll_mode else "#3A2B0F"
+        if reroll_mode:
+            banner_text = "◆  建议刷新 · 本次候选整体偏弱"
+        elif reroll.verdict == "unknown":
+            banner_text = f"◆  暂定最高顺位「{best.name}」"
+        else:
+            banner_text = f"◆  优先拿「{best.name}」"
+
+        banner = tk.Frame(body, bg=accent)
+        banner.pack(fill="x", pady=(0, 7))
+        self._label(banner, banner_text, size=13, weight="bold", fg=accent_fg, bg=accent,
+                    padx=12, pady=7).pack(side="left")
+        self._label(banner, f"已识别 {offer.detected_count} 张", size=8, weight="bold", fg=accent_sub,
+                    bg=accent).pack(side="right", padx=10)
+
+        for i, aug in enumerate(ranked):
+            self._offer_card(body, i, aug, hero=bundle, reroll_mode=reroll_mode,
+                             selected_ids=selected_ids).pack(fill="x", pady=(0, 6))
+
+        if reroll_mode:
+            note_title, note_accent = "刷新建议", REROLL
+            conclusion = reroll.detail + " 刷新次数以游戏内为准，助手不会代点。"
+            note_bg = "#2A1C14"
+        elif reroll.verdict == "unknown":
+            note_title, note_accent = "识别提示", GOLD
+            conclusion = reroll.detail
+            note_bg = PANEL_LIGHT
+        else:
+            note_title, note_accent = "选择结论", GOLD
+            conclusion = self._conclusion_text(bundle, ranked)
+            note_bg = PANEL_LIGHT
+        note = tk.Frame(body, bg=note_bg)
+        note.pack(fill="x", pady=(3, 0))
+        self._label(note, note_title, size=9, weight="bold", fg=note_accent, bg=note_bg, padx=12, pady=7).pack(side="left", anchor="n")
+        self._label(note, conclusion, size=9, fg=TEXT, bg=note_bg, wraplength=WIDTH - 112, justify="left",
+                    padx=0, pady=7).pack(side="left", anchor="w")
+
+        if loadout is not None:
+            self._render_loadout(body, loadout, selected_ids, None, offer_mode=True)
+        if advice is not None:
+            self._render_context_summary(body, advice)
+
+        footer_text = f"OCR {offer.ocr_ms} ms · {self.meta.data_footer()}"
+        if bundle is None:
+            footer_text = "未识别英雄，暂按全服数据参考 · " + footer_text
+        self._label(self.surface, footer_text, size=8, fg=MUTED).pack(pady=(7, 9))
+
+    def _offer_card(self, parent, index: int, aug: RankedAugment, hero: ChampionBundle | None,
+                    reroll_mode: bool = False, selected_ids: tuple[int, ...] = ()) -> tk.Frame:
+        is_best = index == 0
+        if is_best and reroll_mode:
+            card_bg, border = "#2A2118", REROLL
+        elif is_best:
+            card_bg, border = "#14282C", aug.rarity_fg
+        else:
+            card_bg, border = PANEL, BORDER
+        card = tk.Frame(parent, bg=card_bg, highlightbackground=border, highlightthickness=1)
+        inner = tk.Frame(card, bg=card_bg)
+        inner.pack(fill="x", padx=13, pady=8)
+        top = tk.Frame(inner, bg=card_bg)
+        top.pack(fill="x")
+        if is_best and reroll_mode:
+            badge_text, badge_bg, badge_fg = "相对最好", REROLL, "#261406"
+        elif is_best:
+            badge_text, badge_bg, badge_fg = "首选", GOLD, "#1D1607"
+        else:
+            badge_text, badge_bg, badge_fg = f"第{index + 1}顺位", "#2A3A54", "#D5E0EE"
+        self._label(top, badge_text, size=8, weight="bold", fg=badge_fg, bg=badge_bg, padx=7, pady=2).pack(side="left")
+        self._label(top, "  " + aug.name, size=15, weight="bold", fg=(aug.rarity_fg if is_best and not reroll_mode else (GOLD if is_best else TEXT)),
+                    bg=card_bg).pack(side="left")
+        self._label(top, aug.rarity_label, size=8, weight="bold", fg=aug.rarity_fg, bg=aug.rarity_bg,
+                    padx=6, pady=1).pack(side="left", padx=(8, 0))
+        already = aug.id in selected_ids
+        pick_btn = tk.Label(
+            top,
+            text="✓ 已选这张" if already else "我选了这张",
+            font=_font(8, "bold"),
+            fg=GREEN if already else "#D9E5F5",
+            bg="#173B31" if already else "#233550",
+            padx=7, pady=2,
+            cursor="arrow" if already else "hand2",
+        )
+        pick_btn.pack(side="right")
+        if not already:
+            pick_btn.bind("<Button-1>", lambda _e, a=aug.id: self._mark_selected(a))
+        # 统计行
+        stat_bits = []
+        if aug.rank is not None:
+            stat_bits.append(f"{(hero.name if hero else '全服')}适配榜 第 {aug.rank} / {aug.total or '—'} 名")
+        else:
+            stat_bits.append("本命样本不足")
+        if aug.tier is not None:
+            stat_bits.append(f"梯度 {aug.tier_label}")
+        if aug.win_rate is not None:
+            stat_bits.append(f"胜率 {pct(aug.win_rate)}")
+        if aug.pick_rate is not None:
+            stat_bits.append(f"选取率 {pct(aug.pick_rate)}")
+        if aug.games is not None:
+            stat_bits.append(f"{aug.games:,} 局样本")
+        if aug.confidence_note:
+            stat_bits.append(aug.confidence_note)
+        self._label(inner, " · ".join(stat_bits), size=8, fg=SUBTLE, bg=card_bg, wraplength=WIDTH - 62,
+                    justify="left").pack(anchor="w", pady=(4, 1))
+        if aug.description:
+            self._label(inner, "效果  " + aug.description, size=9, fg="#C3D0E2", bg=card_bg,
+                        wraplength=WIDTH - 62, justify="left").pack(anchor="w", pady=(1, 0))
+        return card
+
+    def _conclusion_text(self, hero: ChampionBundle | None, ranked: list[RankedAugment]) -> str:
+        best = ranked[0]
+        hero_name = hero.name if hero else "该英雄"
+        if len(ranked) == 1:
+            return f"当前只稳定识别到「{best.name}」。请以游戏画面最终显示的卡牌为准。"
+        second = ranked[1]
+        if best.rank is not None and second.rank is not None:
+            gap = second.rank - best.rank
+            if gap > 0:
+                return (f"「{best.name}」是{hero_name}本命适配榜第 {best.rank} 名，"
+                        f"比「{second.name}」（第 {second.rank} 名）更靠前。")
+            return f"「{best.name}」与「{second.name}」本命排名接近，优先选画面中更契合当前阵容的一张。"
+        wr_b, wr_s = best.win_rate, second.win_rate
+        if wr_b is not None and wr_s is not None:
+            diff = (wr_b - wr_s) * 100
+            if diff >= 0:
+                return f"缺少本命排名，暂按全服数据：{best.name} 胜率比 {second.name} 高 {diff:.1f} 个百分点。"
+            return f"本命样本不足，暂按全服数据：两者差距很小，请结合卡牌效果与当前阵容选择。"
+        return "样本不足，请结合卡牌效果和当前阵容选择。"

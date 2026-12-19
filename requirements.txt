@@ -1,0 +1,13 @@
+# Python 3.12
+rapidocr_onnxruntime==1.4.4
+onnxruntime==1.20.1
+opencv-python-headless==4.11.0.86
+numpy==1.26.4
+Pillow>=11
+mss==10.2.0
+pywin32>=311
+requests>=2.32
+pypinyin>=0.55
+rapidfuzz>=3.14
+pycryptodome==4.8.0
+pystray==0.19.5
