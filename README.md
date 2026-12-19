@@ -144,6 +144,16 @@ tests/test_core.py            自动化测试
 
 测试覆盖数据加载与推荐、装备购买感知、状态恢复（含gameId）、OCR逐槽刷新、亮度错例回放、多卡位置、蓝按钮模板及分辨率归一化。当前38项通过。
 
+## 致谢
+
+感谢以下公开项目、接口与开源工具；它们为本项目提供了数据、协议参考或基础设施，不代表其作者认可或参与本项目：
+
+- **[valkia/aramgg_client](https://github.com/valkia/aramgg_client)**：其公开文档与研究帮助我们理解了 aramgg 客户端数据及 iCreate 本地海克斯事件格式，是项目早期探索和旧实验通道的重要参考。当前默认启用的 OCR、亮度与按钮时序识别为本项目自行实现，不依赖该项目运行。
+- **[aramgg](https://data.dtodo.cn)**：提供海克斯大乱斗英雄、强化符文、装备统计与图标元数据接口，以及配套的客户端数据版本和校验清单。
+- **Riot Games／《英雄联盟》**：提供 Live Client Data API、LCU 本地只读接口及游戏数据格式与环境。
+- 开源依赖的维护者与贡献者：**[RapidOCR](https://github.com/RapidAI/RapidOCR)**、**[ONNX Runtime](https://github.com/microsoft/onnxruntime)**、**[OpenCV](https://github.com/opencv/opencv)**、**[NumPy](https://github.com/numpy/numpy)**、**[python-mss](https://github.com/BoboTiG/python-mss)**、**[Pillow](https://github.com/python-pillow/Pillow)**、**[pywin32](https://github.com/mhammond/pywin32)**、**[pystray](https://github.com/moses-palmer/pystray)**、**[Requests](https://github.com/psf/requests)**、**[RapidFuzz](https://github.com/rapidfuzz/RapidFuzz)**、**[PyCryptodome](https://github.com/Legrandin/pycryptodome)**、**[pypinyin](https://github.com/mozillazg/python-pinyin)**。
+- 特别感谢实际参与实机测试、指出误识别案例并帮助校准卡位、逐槽刷新、蓝按钮时序与分辨率适配的使用者与朋友；没有这些真实反馈就没有现在的识别稳定性。
+
 ## 数据来源与声明
 
 - `data/aramgg-16.24.2` 为公开社区接口提供的英雄/强化符文/装备统计数据与图标元数据；其权利归 aramgg / Riot Games 等原权利方所有，本项目仅作个人学习查询，不主张拥有这些游戏数据或商标。
