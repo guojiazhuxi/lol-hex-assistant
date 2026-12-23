@@ -15,6 +15,7 @@ tools/
 dist/
 build/
 *.spec
+!packaging/HexAssistant.spec
 *.exe
 *.log
 *.tmp

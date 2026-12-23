@@ -31,6 +31,7 @@ import mss
 import numpy as np
 
 from .resolution import detect_game_resolution
+from .paths import app_home, bundle_root
 from .state import OfferInfo, SharedState
 from .vision import enable_dpi_awareness, find_game_client_rect
 
@@ -47,7 +48,7 @@ CAPTURE_INTERVAL = 0.125
 # OCR 已连续多帧读不到候选后才报告清空；清空后再观察约0.8秒即可。
 # 真正最小化时蓝按钮从第一次检查起就存在并立即否决，不依赖这段等待。
 CLOSE_SETTLE_SECONDS = 0.8
-BUTTON_TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "data" / "minimized_augment_button.png"
+BUTTON_TEMPLATE_PATH = bundle_root() / "data" / "minimized_augment_button.png"
 BUTTON_SCORE_THRESHOLD = 0.50
 HOVER_MIN_VALUE = 38.0
 HOVER_MIN_RATIO = 2.0
@@ -68,7 +69,7 @@ BUTTON_LOST_CONFIRM_CHECKS = 2
 # 真正选完后通常0.10–0.30。活动监测用较低阈值识别“仍存在”，提交后的否决仍用0.50。
 ACTIVE_BUTTON_PRESENT_THRESHOLD = 0.36
 HOVER_FALLBACK_MAX_AGE = 3.5
-DEBUG_LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "selection-debug.jsonl"
+DEBUG_LOG_PATH = app_home() / "logs" / "selection-debug.jsonl"
 
 
 class SelectionDebugLog:

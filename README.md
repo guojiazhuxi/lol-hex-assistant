@@ -30,6 +30,20 @@
 - 错过自动记录时，可在浮窗内按轮次手动点选；已记录条目可撤销。
 - 右键托盘菜单：显示/隐藏浮窗、暂停识别/恢复识别、退出助手。
 
+## 开箱即用便携版（Windows，无需安装Python）
+
+前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.0.0-win64.exe`**（约109.5 MB）。
+
+- 系统要求：Windows 10/11 64位；不需要安装Python、pip或任何依赖；
+- EXE已包含Python解释器、Tk、OpenCV、ONNX Runtime、RapidOCR模型、系统托盘组件与全部游戏元数据；
+- **双击即可运行**，没有命令行黑窗；首次启动单文件会在后台解包到系统临时目录，通常需要约3–6秒，之后自动检测对局；
+- 放到任意可写目录即可，不需要项目源码；
+- 运行数据写入`%LOCALAPPDATA%\HexAssistant\`：`logs\assistant.log`、`logs\runtime.json`、`logs\selection-debug.jsonl`、`config\window.json`；可用环境变量`HEX_ASSISTANT_HOME`覆盖数据目录；
+- 这是本地构建的未签名程序，首次下载可能被Windows SmartScreen或杀毒软件提示；请只从本仓库Releases下载并自行核对SHA-256；
+- SHA-256：`fbf4cc7636018dcf6009261311d259281b21dbbc7bbaae6e54ef041e68125476`。
+
+如果希望从源码运行或自行重新打包，继续看下面的步骤。
+
 ## 环境要求
 
 - Windows 10/11，64位
@@ -61,6 +75,15 @@ py -3.12 -m venv .venv
 
 `start_assistant.bat` 通过 `run_assistant.py` 启动：读取 `.venv\pyvenv.cfg` 指向的底层 `pythonw.exe`，再显式加载 `.venv\Lib\site-packages`。这样避免 Windows 上工作区内 `.venv` 启动器继承低完整性标签后无法注册托盘图标的问题；不修改系统权限。
 
+### 重新构建单文件EXE
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
+```
+
+输出位于`dist\HexAssistant.exe`。构建脚本使用[packaging/HexAssistant.spec](packaging/HexAssistant.spec)收集Python运行时、Tk、OpenCV、ONNX Runtime、RapidOCR模型、pystray及`data/`，并生成SHA-256。源码运行时日志仍在项目`logs/`；冻结便携版则自动改用`%LOCALAPPDATA%\HexAssistant\`。
+
 停止：
 
 - 托盘右键「退出助手」，或浮窗 `✕`；或
@@ -88,8 +111,11 @@ py -3.12 -m venv .venv
 ```text
 assistant.py                  主入口（Live监控、OCR、选卡、UI线程）
 run_assistant.py              普通权限启动引导（加载venv依赖）
+requirements-build.txt        构建便携EXE的额外工具
 start_assistant.bat           后台启动
 stop_assistant.bat / scripts  停止本机助手
+packaging/HexAssistant.spec   PyInstaller单文件便携版配置
+scripts/build_windows.ps1     一键构建便携版并输出SHA-256
 lol_assistant/
   live_client.py              Live Client API、LCU gameId只读
   vision.py                   RapidOCR候选识别、逐槽共识
@@ -100,6 +126,7 @@ lol_assistant/
   ui.py                       无边框浮窗、任务栏/托盘联动
   tray.py                     Windows托盘
   window_settings.py          浮窗位置保存
+  paths.py                    源码/冻结EXE的只读资源与可写数据目录
   tencent_source.py           旧实验通道（默认关闭，已确认当前环境上游不产出所需事件）
   hud_research.py              旧离线研究采集（默认关闭）
 data/                         本地英雄/装备/海克斯元数据与按钮模板

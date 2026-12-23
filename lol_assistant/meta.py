@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+from .paths import bundle_root
+
+ROOT = bundle_root()
 
 
 def _find_data_dir() -> Path:

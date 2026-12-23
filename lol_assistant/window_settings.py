@@ -5,8 +5,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-CONFIG_FILE = ROOT / "config" / "window.json"
+from .paths import app_home, config_file
+
+ROOT = app_home()
+CONFIG_FILE = config_file()
 DEFAULT_POSITION = (24, 96)
 WINDOW_WIDTH = 464
 

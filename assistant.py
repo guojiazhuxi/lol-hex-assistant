@@ -19,7 +19,7 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -27,6 +27,7 @@ from lol_assistant.live_client import EnemyView, GameInfo, GameMonitor  # noqa: 
 from lol_assistant.hud_research import HudResearchCollector  # noqa: E402
 from lol_assistant.selection_auto import SelectionAnimationDetector  # noqa: E402
 from lol_assistant.meta import DATA_DIR, MetaRepository  # noqa: E402
+from lol_assistant.paths import logs_dir  # noqa: E402
 from lol_assistant.state import OfferInfo, SharedState  # noqa: E402
 from lol_assistant.tencent_source import TencentAutoDetector  # noqa: E402
 from lol_assistant.ui import CoachWindow  # noqa: E402
@@ -42,12 +43,12 @@ from lol_assistant.window_settings import (  # noqa: E402
 )
 
 APP_NAME = "LoLHexAssistant"
-LOGS = ROOT / "logs"
+LOGS = logs_dir()
 _MUTEX_HANDLE = None
 
 
 def setup_logging(verbose: bool = False) -> logging.Logger:
-    LOGS.mkdir(exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(APP_NAME)
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
@@ -81,7 +82,7 @@ def _single_instance() -> bool:
 
 
 def _write_pid() -> None:
-    LOGS.mkdir(exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
     (LOGS / "assistant.pid").write_text(str(os.getpid()), encoding="ascii")
     def _cleanup():
         try:
