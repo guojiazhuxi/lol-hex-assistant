@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import time
 import tkinter as tk
@@ -31,6 +32,7 @@ MUTED = "#93A4BE"
 SUBTLE = "#B9C7DC"
 GREEN = "#6EE7A8"
 WIDTH = 464
+COMPACT_WIDTH = 356
 FONT = "Microsoft YaHei UI"
 
 
@@ -84,6 +86,8 @@ class CoachWindow:
         self._taskbar_ready = False
         self._self_iconified = False
         self._user_minimized = False
+        self.compact = self._initial_compact_mode()
+        self.width = COMPACT_WIDTH if self.compact else WIDTH
 
         self.root.title("海克斯助手")
         self.root.overrideredirect(True)
@@ -103,6 +107,27 @@ class CoachWindow:
         self.root.after(80, self._tick)
 
     # ---------- lifecycle ----------
+    @staticmethod
+    def _initial_compact_mode() -> bool:
+        """单显示器默认精简，避免完整长面板遮挡画面；双屏保留完整视图。"""
+        override = os.environ.get("HEX_ASSISTANT_COMPACT", "").strip().lower()
+        if override in {"1", "true", "yes", "on"}:
+            return True
+        if override in {"0", "false", "no", "off"}:
+            return False
+        try:
+            import ctypes
+            return int(ctypes.windll.user32.GetSystemMetrics(80)) <= 1
+        except Exception:
+            return False
+
+    def _toggle_compact(self) -> None:
+        self.compact = not self.compact
+        self.collapsed = False
+        self.width = COMPACT_WIDTH if self.compact else WIDTH
+        self._last_rev = -1
+        self.logger.info("ui: compact=%s", self.compact)
+
     def _enable_taskbar_entry(self) -> None:
         """保留无边框外观，但让同一个浮窗成为正常任务栏按钮（不是另开窗口）。"""
         try:
@@ -301,7 +326,7 @@ class CoachWindow:
         self.root.update_idletasks()
         h = max(56, self.surface.winfo_reqheight() + 2)
         self.display_pos = list(fit_window_position(self.pos[0], self.pos[1], h))
-        self.root.geometry(f"{WIDTH}x{h}{_offset(self.display_pos[0])}{_offset(self.display_pos[1])}")
+        self.root.geometry(f"{self.width}x{h}{_offset(self.display_pos[0])}{_offset(self.display_pos[1])}")
         self.root.update_idletasks()
 
     # ---------- dragging / buttons ----------
@@ -371,6 +396,10 @@ class CoachWindow:
         self.outer.configure(bg=GOLD if offer else BORDER)
         self.surface.configure(bg=BG)
         bundle = self.meta.champion(game.champion_id) if game.champion_id is not None else None
+        if self.compact:
+            self._render_compact(game, offer, bundle, selected_ids)
+            self._apply_geometry()
+            return
         top = tk.Frame(self.surface, bg=BG)
         top.pack(fill="x", padx=18, pady=(12, 0))
         brand = self._label(top, "◆ 海克斯助手", size=11, weight="bold", fg=GOLD)
@@ -415,6 +444,61 @@ class CoachWindow:
         else:
             self._render_idle()
         self._apply_geometry()
+
+    def _render_compact(self, game: GameInfo, offer: OfferInfo | None,
+                        bundle: ChampionBundle | None, selected_ids: tuple[int, ...]) -> None:
+        """单屏精简视图：只保留决策所需的首选、顺序、已选和出装摘要。"""
+        top = tk.Frame(self.surface, bg=BG)
+        top.pack(fill="x", padx=14, pady=(9, 0))
+        brand = self._label(top, "◆ 海克斯助手", size=11, weight="bold", fg=GOLD)
+        brand.pack(side="left")
+        self._bind_drag(top)
+        self._bind_drag(brand)
+        self._button(top, "✕", self.close).pack(side="right")
+        self._button(top, "全", self._toggle_compact).pack(side="right", padx=(0, 4))
+        self._label(top, "精", size=9, fg=CYAN, padx=5, pady=1).pack(side="right", padx=(0, 4))
+
+        body = tk.Frame(self.surface, bg=BG)
+        body.pack(fill="x", padx=14, pady=(6, 10))
+        if offer is not None:
+            ranked = self.meta.rank_offer_for_champion(bundle.id if bundle else None, list(offer.names))
+            if not ranked:
+                self._label(body, "候选已弹出，暂未匹配到统计", size=10, weight="bold", fg=GOLD).pack(anchor="w")
+                self._label(body, " / ".join(offer.names), size=9, fg=TEXT, wraplength=COMPACT_WIDTH - 28,
+                            justify="left").pack(anchor="w", pady=(4, 0))
+                return
+            best = ranked[0]
+            reroll = assess_reroll(bundle.name if bundle else "", ranked, offer.detected_count)
+            if reroll.is_reroll:
+                accent, fg, headline = REROLL, "#231305", "建议刷新 · 这组整体偏弱"
+            elif reroll.verdict == "unknown":
+                accent, fg, headline = GOLD, "#1D1607", f"暂定首选：{best.name}"
+            else:
+                accent, fg, headline = GOLD, "#1D1607", f"优先拿：{best.name}"
+            banner = tk.Frame(body, bg=accent)
+            banner.pack(fill="x", pady=(0, 5))
+            self._label(banner, headline, size=12, weight="bold", fg=fg, bg=accent,
+                        padx=10, pady=6).pack(side="left")
+            order = "   ".join(f"{i}. {a.name}" for i, a in enumerate(ranked, 1))
+            self._label(body, order, size=9, fg=TEXT, wraplength=COMPACT_WIDTH - 28,
+                        justify="left").pack(anchor="w")
+            return
+
+        hero = bundle.name if bundle is not None else "未识别英雄"
+        state = "对局监控中" if game.in_game else ("选人阶段" if game.phase == "champ_select" else "待命中")
+        self._label(body, f"{hero} · {state}", size=11, weight="bold", fg=TEXT).pack(anchor="w")
+        names = [str(self.meta.augments_by_id.get(i, {}).get("name", f"#{i}")) for i in selected_ids]
+        chosen = "已选：" + (" / ".join(names) if names else "尚未记录")
+        self._label(body, chosen, size=9, fg=GOLD if names else MUTED, wraplength=COMPACT_WIDTH - 28,
+                    justify="left").pack(anchor="w", pady=(5, 0))
+        if bundle is not None:
+            loadout = build_loadout(self.meta, bundle, selected_ids, game.enemies,
+                                    own_item_ids=game.own_item_ids)
+            if loadout is not None and loadout.items:
+                items = " → ".join(item.name for item in loadout.items)
+                self._label(body, f"出装：{items}", size=9, fg=SUBTLE, wraplength=COMPACT_WIDTH - 28,
+                            justify="left").pack(anchor="w", pady=(4, 0))
+        self._label(body, "点「全」展开完整推荐 · 托盘可隐藏", size=8, fg=MUTED).pack(anchor="w", pady=(5, 0))
 
     def _render_hero(self, bundle: ChampionBundle, offer_mode: bool, game: GameInfo) -> None:
         wrap = tk.Frame(self.surface, bg=BG)

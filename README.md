@@ -17,7 +17,7 @@
 - **候选识别**：识别三/四选一候选名称；支持单个槽位刷新，刷新后立即显示新卡牌。
 - **对局状态**：读取官方 Live Client Data API，识别当前英雄、敌方阵容与敌我装备。
 - **出装建议**：结合英雄本命统计、已选强化符文、敌我阵容和已购买装备推荐六件路线；心之钢等小件会推动推荐向坦克路线调整。
-- **悬浮窗**：无边框深色置顶面板，可拖动位置；同一个窗口注册到 Windows 任务栏，并额外提供系统托盘图标。
+- **悬浮窗**：无边框深色置顶面板，可拖动位置；同一个窗口注册到 Windows 任务栏，并额外提供系统托盘图标。**单显示器默认自动启用精简模式**：只显示当前首选/刷新建议、候选顺序、已选与出装上件摘要（约356像素宽）；点面板上的「全」可展开完整推荐。
 - **托盘/任务栏控制**：显示或隐藏浮窗、暂停或恢复识别、正常退出。
 - **本地调试日志**：`logs/assistant.log` 文本日志与 `logs/selection-debug.jsonl` 结构化亮度/卡位/提交日志；默认不保存游戏截图。
 - **分辨率自适应**：运行中自动读取游戏窗口实际客户区宽高。支持常见16:9配置，代码针对1080p、1440p、4K UHD做了归一化；1440p为本机实机标定，1080p/4K目前仅离线截图缩放校验，非16:9不保证。
@@ -27,12 +27,13 @@
 - 进入对局后浮窗自动显示；离开对局后自身最小化到任务栏，不会额外弹出第二个控制窗口。
 - 点击任务栏按钮或在托盘选择「显示/隐藏浮窗」可恢复/最小化同一个浮窗。
 - 浮窗标题栏 `－` 折叠/展开详细推荐，`✕` 退出。
+- **单屏防遮挡**：检测到只有一块显示器时自动使用约356px宽的精简面板，高度随内容收缩（例如候选时约120px）；点「全」切回完整面板。双屏环境保持完整面板。可用环境变量`HEX_ASSISTANT_COMPACT=1`强制精简或`=0`强制完整。
 - 错过自动记录时，可在浮窗内按轮次手动点选；已记录条目可撤销。
 - 右键托盘菜单：显示/隐藏浮窗、暂停识别/恢复识别、退出助手。
 
 ## 开箱即用便携版（Windows，无需安装Python）
 
-前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.0.0-win64.exe`**（约109.5 MB）。
+前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.1.0-win64.exe`**（约109.5 MB）。
 
 - 系统要求：Windows 10/11 64位；不需要安装Python、pip或任何依赖；
 - EXE已包含Python解释器、Tk、OpenCV、ONNX Runtime、RapidOCR模型、系统托盘组件与全部游戏元数据；
@@ -40,7 +41,7 @@
 - 放到任意可写目录即可，不需要项目源码；
 - 运行数据写入`%LOCALAPPDATA%\HexAssistant\`：`logs\assistant.log`、`logs\runtime.json`、`logs\selection-debug.jsonl`、`config\window.json`；可用环境变量`HEX_ASSISTANT_HOME`覆盖数据目录；
 - 这是本地构建的未签名程序，首次下载可能被Windows SmartScreen或杀毒软件提示；请只从本仓库Releases下载并自行核对SHA-256；
-- SHA-256：`fbf4cc7636018dcf6009261311d259281b21dbbc7bbaae6e54ef041e68125476`。
+- SHA-256：`437cb9983f09b2ca9c91b32faedf41aa3d6b09879206e9a6ffa6a70b688cb510`。
 
 如果希望从源码运行或自行重新打包，继续看下面的步骤。
 
