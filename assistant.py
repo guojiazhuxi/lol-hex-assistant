@@ -24,6 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lol_assistant.live_client import EnemyView, GameInfo, GameMonitor  # noqa: E402
+from lol_assistant.candidate_presence import candidate_presence_worker  # noqa: E402
 from lol_assistant.hud_research import HudResearchCollector  # noqa: E402
 from lol_assistant.selection_auto import SelectionAnimationDetector  # noqa: E402
 from lol_assistant.meta import DATA_DIR, MetaRepository  # noqa: E402
@@ -219,6 +220,14 @@ def run_live(args, meta: MetaRepository, logger: logging.Logger) -> int:
     )
     monitor.start()
     vision.start()
+    # 蓝方块快速存在检查独立常驻：不等OCR；OCR只负责候选名称、推荐和最终映射。
+    presence = threading.Thread(
+        target=candidate_presence_worker,
+        args=(state, stop_event, logger, pause_event),
+        name="candidate-presence",
+        daemon=True,
+    )
+    presence.start()
     auto_detector: TencentAutoDetector | None = None
     # 本机 iCreate 0.7.1 实测没有游戏海克斯事件，默认不再读取/解密其日志或额外访问 LCU。
     # 仅保留纯截屏 OCR 与手动确认；如上游以后适配，可显式设 LOL_COACH_TENCENT_AUTO=1 重新实验。
@@ -268,6 +277,7 @@ def run_live(args, meta: MetaRepository, logger: logging.Logger) -> int:
             tray.stop()
         monitor.join(timeout=2.0)
         vision.join(timeout=3.0)
+        presence.join(timeout=2.0)
         if auto_detector is not None:
             auto_detector.join(timeout=2.0)
         if hud_research is not None:

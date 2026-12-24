@@ -68,6 +68,10 @@ BUTTON_LOST_CONFIRM_CHECKS = 2
 # 候选展开期间底部按钮会随动画明暗变化：实局仍展开时低分约0.40–0.48，高分约0.997；
 # 真正选完后通常0.10–0.30。活动监测用较低阈值识别“仍存在”，提交后的否决仍用0.50。
 ACTIVE_BUTTON_PRESENT_THRESHOLD = 0.36
+# 已确认消失后，不能再用0.36附近的一次弱反弹恢复“按钮仍存在”：关闭动画/背景可能瞬间匹配到
+# 0.37–0.41，从而覆盖真正点击时的lost_at，并让最后1秒窗口错过正确悬停。恢复必须达到原否决门槛；
+# 弱反弹只记诊断，不重置首次消失时间。真实短暂回到0.99的轮次仍可恢复。
+BUTTON_RESTORE_THRESHOLD = BUTTON_SCORE_THRESHOLD
 HOVER_FALLBACK_MAX_AGE = 3.5
 DEBUG_LOG_PATH = app_home() / "logs" / "selection-debug.jsonl"
 
@@ -232,6 +236,34 @@ def select_window_hover(events, lost_at: float | None, now: float) -> tuple[dict
     if not eligible:
         return None, basis
     return max(eligible, key=lambda e: (float(e.get("gain", 0.0)), float(e.get("peak_value", 0.0)))), basis
+
+
+def update_button_presence(state: dict, score: float, now: float) -> str | None:
+    """用滞回门槛更新候选界面的蓝按钮状态，返回 seen/reappeared/disappeared/weak-rebound/None。
+
+    展开期间允许0.36以上的低分保持“仍存在”；首次消失需连续两次低分。
+    已消失后，只有达到0.50的强匹配才能撤销lost_at，0.36–0.50的弱反弹不清除首次消失时间。
+    """
+    score = float(score)
+    if score >= ACTIVE_BUTTON_PRESENT_THRESHOLD:
+        if state.get("seen_at") is None:
+            state.update({"seen_at": now, "lost_at": None, "low_checks": 0})
+            return "seen"
+        if state.get("lost_at") is not None:
+            if score >= BUTTON_RESTORE_THRESHOLD:
+                state.update({"lost_at": None, "seen_at": now, "low_checks": 0})
+                return "reappeared"
+            # 关闭动画/背景的弱匹配：保留第一次真实消失的时刻，不重新开放悬停采样窗口。
+            return "weak-rebound"
+        state.update({"seen_at": now, "low_checks": 0})
+        return None
+    if state.get("seen_at") is not None and state.get("lost_at") is None:
+        low_checks = int(state.get("low_checks", 0)) + 1
+        state["low_checks"] = low_checks
+        if low_checks >= BUTTON_LOST_CONFIRM_CHECKS:
+            state["lost_at"] = now
+            return "disappeared"
+    return None
 
 
 class SelectionAnimationDetector(threading.Thread):
@@ -508,29 +540,31 @@ class SelectionAnimationDetector(threading.Thread):
                     bscore = minimized_button_score(bgr, self._button_template, client_size=(w, h))
                     button_state["checks"] += 1
                     button_state["last_score"] = round(bscore, 3)
-                    if bscore >= ACTIVE_BUTTON_PRESENT_THRESHOLD:
-                        if button_state.get("seen_at") is None:
-                            self.logger.info("selection-auto: active blue button seen score=%.3f", bscore)
-                            debug.emit("button-seen", round=round_seq, score=round(bscore, 4),
-                                       t_ms=int((now - round_started) * 1000))
-                        elif button_state.get("lost_at") is not None:
-                            # 闪烁后按钮恢复：撤销“消失”判断，继续正常采样。
-                            debug.emit("button-reappeared", round=round_seq, score=round(bscore, 4),
-                                       t_ms=int((now - round_started) * 1000))
-                            button_state["lost_at"] = None
-                        button_state["seen_at"] = now
-                        button_state["low_checks"] = 0
-                    elif button_state.get("seen_at") is not None and button_state.get("lost_at") is None:
-                        button_state["low_checks"] += 1
-                        if button_state["low_checks"] >= BUTTON_LOST_CONFIRM_CHECKS:
-                            button_state["lost_at"] = now
-                            self.logger.info("selection-auto: active blue button disappeared score=%.3f; hover_window_start=%sms",
-                                             bscore, int((now - HOVER_CONFIRM_WINDOW - round_started) * 1000))
-                            debug.emit("button-disappeared", round=round_seq, score=round(bscore, 4),
-                                       t_ms=int((now - round_started) * 1000),
-                                       window_ms=int(HOVER_CONFIRM_WINDOW * 1000),
-                                       last_hover_slot=(last_hover or {}).get("index"),
-                                       last_hover_age_ms=(int((now - last_hover["at"]) * 1000) if last_hover else None))
+                    button_event = update_button_presence(button_state, bscore, now)
+                    if button_event == "seen":
+                        self.logger.info("selection-auto: active blue button seen score=%.3f", bscore)
+                        debug.emit("button-seen", round=round_seq, score=round(bscore, 4),
+                                   t_ms=int((now - round_started) * 1000))
+                    elif button_event == "reappeared":
+                        # 只有强匹配才撤销“消失”；继续正常采样。
+                        debug.emit("button-reappeared", round=round_seq, score=round(bscore, 4),
+                                   t_ms=int((now - round_started) * 1000))
+                    elif button_event == "weak-rebound":
+                        # 不改变lost_at；记录证据便于以后回放调参。
+                        lost_at = button_state.get("lost_at")
+                        debug.emit("button-weak-rebound", round=round_seq, score=round(bscore, 4),
+                                   t_ms=int((now - round_started) * 1000),
+                                   restore_threshold=BUTTON_RESTORE_THRESHOLD,
+                                   retained_lost_ms=(int((lost_at - round_started) * 1000)
+                                                     if lost_at is not None else None))
+                    elif button_event == "disappeared":
+                        self.logger.info("selection-auto: active blue button disappeared score=%.3f; hover_window_start=%sms",
+                                         bscore, int((now - HOVER_CONFIRM_WINDOW - round_started) * 1000))
+                        debug.emit("button-disappeared", round=round_seq, score=round(bscore, 4),
+                                   t_ms=int((now - round_started) * 1000),
+                                   window_ms=int(HOVER_CONFIRM_WINDOW * 1000),
+                                   last_hover_slot=(last_hover or {}).get("index"),
+                                   last_hover_age_ms=(int((now - last_hover["at"]) * 1000) if last_hover else None))
                 except Exception:
                     pass
             last_values = [round(x, 1) for x in values]

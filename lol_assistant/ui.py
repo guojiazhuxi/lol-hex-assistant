@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .context import ContextAdvice, analyze_context
+from .display_layout import (DEFAULT_DOCK_SIZE, dock_position, enabled_monitors, game_client_rect,
+                             monitor_for_point, screen_relation)
 from .live_client import GameInfo
 from .loadout import LoadoutAdvice, PlannedItem, build_loadout
 from .meta import BuildPlan, ChampionBundle, MetaRepository, RankedAugment, pct
@@ -33,6 +35,7 @@ GREEN = "#6EE7A8"
 WIDTH = 464
 FONT = "Microsoft YaHei UI"
 AUTO_RETRACT_SECONDS = 3.0
+DOCK_WIDTH, DOCK_HEIGHT = DEFAULT_DOCK_SIZE
 
 
 def _font(size: int, weight: str = "normal") -> tuple[str, int, str]:
@@ -42,6 +45,54 @@ def _font(size: int, weight: str = "normal") -> tuple[str, int, str]:
 def _offset(value: int) -> str:
     """Tk geometry 的带符号偏移：正数 +24，负数 -24。"""
     return f"+{value}" if value >= 0 else str(value)
+
+
+class ShowDock:
+    """浮窗隐藏时贴附在游戏屏幕边缘的小型「显示助手」按钮。"""
+
+    def __init__(self, master: tk.Misc, command):
+        self.command = command
+        self.visible = False
+        self.rect: tuple[int, int, int, int] | None = None
+        self.window = tk.Toplevel(master)
+        self.window.withdraw()
+        self.window.title("显示海克斯助手")
+        self.window.overrideredirect(True)
+        self.window.configure(bg=GOLD)
+        try:
+            self.window.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        normal_bg = "#101C2E"
+        self.label = tk.Label(self.window, text="显\n示\n助\n手", font=_font(10, "bold"),
+                              fg=GOLD, bg=normal_bg, cursor="hand2", padx=7, pady=9)
+        self.label.pack(fill="both", expand=True, padx=1, pady=1)
+        self.label.bind("<Button-1>", lambda _event: self.command())
+        self.label.bind("<Enter>", lambda _event: self.label.configure(fg=TEXT, bg=PANEL_LIGHT))
+        self.label.bind("<Leave>", lambda _event: self.label.configure(fg=GOLD, bg=normal_bg))
+
+    def show(self, x: int, y: int, width: int = DOCK_WIDTH, height: int = DOCK_HEIGHT) -> None:
+        rect = (int(x), int(y), int(width), int(height))
+        try:
+            if self.rect != rect:
+                self.window.geometry(f"{width}x{height}{_offset(x)}{_offset(y)}")
+                self.rect = rect
+            if not self.visible:
+                self.window.deiconify()
+                self.window.attributes("-topmost", True)
+                self.window.lift()
+                self.visible = True
+        except tk.TclError:
+            self.visible = False
+
+    def hide(self) -> None:
+        if not self.visible:
+            return
+        try:
+            self.window.withdraw()
+        except tk.TclError:
+            pass
+        self.visible = False
 
 
 class CoachWindow:
@@ -62,6 +113,7 @@ class CoachWindow:
         self.shared = shared
         self.logger = logger
         self._offer_history: tuple[OfferInfo, ...] = ()
+        self._presence_offer: OfferInfo | None = None
         self.always_show = always_show
         self.persist_position = persist_position and not always_show
         self.position_file = Path(position_file)
@@ -88,6 +140,15 @@ class CoachWindow:
         self._offer_active = False
         self._auto_suppressed = False
         self._retract_at: float | None = None
+        # 启动时只按当前屏幕关系初始化长显：单屏/与游戏同屏=关，多屏且与游戏不同屏=开。
+        monitors = enabled_monitors()
+        same_screen, overlay_monitor, game_monitor = screen_relation(
+            (self.pos[0], self.pos[1]), game_client_rect(), monitors)
+        self._same_screen = same_screen
+        self.long_display = True if always_show else not same_screen
+        self.logger.info("ui: startup placement monitors=%s overlay_screen=%s game_screen=%s same_screen=%s long_display=%s",
+                         len(monitors), overlay_monitor.bounds, game_monitor.bounds, same_screen,
+                         "on" if self.long_display else "off")
 
         self.root.title("海克斯助手")
         self.root.overrideredirect(True)
@@ -101,6 +162,8 @@ class CoachWindow:
         self.outer.pack(fill="both", expand=True)
         self.surface = tk.Frame(self.outer, bg=BG)
         self.surface.pack(fill="both", expand=True, padx=1, pady=1)
+        self._dock = ShowDock(self.root, self.show_from_dock)
+        self._last_dock_refresh = 0.0
         self._enable_taskbar_entry()
         self.root.withdraw()
         self.root.after(120, self._minimize_initial_to_taskbar)
@@ -261,39 +324,119 @@ class CoachWindow:
             self._notify_visibility()
         self.root.lift()
 
-    def _manual_view_requested(self) -> bool:
-        """托盘显示、演示或任务栏恢复的主动查看不随候选结束而收回。"""
-        return bool((self.always_show or self.manual_show)
+    def _sync_dock(self, now: float, *, force: bool = False) -> None:
+        """浮窗不可见时，在游戏所在屏幕右缘显示可点击的「显示助手」吸附按钮。"""
+        if self._stopped:
+            return
+        if self.visible:
+            self._dock.hide()
+            return
+        if not force and now - self._last_dock_refresh < 0.35:
+            return
+        self._last_dock_refresh = now
+        monitors = enabled_monitors()
+        game_rect = game_client_rect()
+        x, y, target = dock_position(game_rect, (self.pos[0], self.pos[1]), monitors, (DOCK_WIDTH, DOCK_HEIGHT))
+        was_visible = self._dock.visible
+        self._dock.show(x, y, DOCK_WIDTH, DOCK_HEIGHT)
+        if not was_visible and self._dock.visible:
+            overlay_screen = monitor_for_point(self.pos[0] + 80, self.pos[1] + 32, monitors)
+            self.logger.info("ui: dock button shown x=%s y=%s w=%s h=%s game_screen=%s overlay_screen=%s",
+                             x, y, DOCK_WIDTH, DOCK_HEIGHT, target.bounds, overlay_screen.bounds)
+
+    def show_from_dock(self) -> None:
+        """点击吸附按钮：仅本次手动显示，不改变长显开关；隐藏后按钮消失。"""
+        if self._stopped:
+            return
+        self.tray_force_hidden = False
+        self.manual_show = True
+        self._auto_suppressed = False
+        self._user_minimized = False
+        self._retract_at = None
+        self._last_rev = -1
+        self._dock.hide()
+        self._show()
+        self.logger.info("ui: shown from dock button; temporary manual view (long_display=%s)", self.long_display)
+
+    def _toggle_long_display(self) -> None:
+        """人工切换长显；之后保持这个选择，直到屏幕同屏/不同屏关系发生切换。
+
+        点击长显本身即明确指定后续显示策略，因此同时结束任务栏/托盘/吸附按钮
+        带来的临时“手动查看”保持；否则关掉长显后窗口仍会被manual_show钉住。
+        """
+        self.manual_show = False
+        self.long_display = not self.long_display
+        if self.long_display:
+            self._retract_at = None
+        self._last_rev = -1
+        self.logger.info("ui: long display=%s (manual)", "on" if self.long_display else "off")
+
+    def _apply_screen_relation(self, same_screen: bool, *, overlay_screen=None, game_screen=None) -> bool:
+        """仅当浮窗与游戏的同屏关系发生切换时自动改长显；平时不修正人工选择。
+
+        同屏→不同屏：自动打开长显；不同屏→同屏：自动关闭长显。返回长显是否真的改变。
+        """
+        same_screen = bool(same_screen)
+        if same_screen == self._same_screen or self.always_show:
+            return False
+        old_relation = "same" if self._same_screen else "different"
+        new_relation = "same" if same_screen else "different"
+        self._same_screen = same_screen
+        new_long_display = not same_screen
+        changed = self.long_display != new_long_display
+        self.long_display = new_long_display
+        if new_long_display:
+            self._retract_at = None
+        self._last_rev = -1
+        self.logger.info("ui: screen relation changed %s->%s overlay_screen=%s game_screen=%s; long_display auto=%s%s",
+                         old_relation, new_relation, overlay_screen, game_screen,
+                         "on" if new_long_display else "off", "" if changed else " (already set)")
+        return changed
+
+    def _sync_screen_relation(self) -> None:
+        """拖动结束后检测浮窗相对游戏是否换屏；只在同屏↔不同屏切换时更新长显。"""
+        if self.always_show or self._drag is not None:
+            return
+        same_screen, overlay_monitor, game_monitor = screen_relation(
+            (self.pos[0], self.pos[1]), game_client_rect(), enabled_monitors())
+        self._apply_screen_relation(same_screen, overlay_screen=overlay_monitor.bounds,
+                                    game_screen=game_monitor.bounds)
+
+    def _persistent_view_requested(self) -> bool:
+        """长显开启或主动查看时不随候选结束收回；手动隐藏/最小化优先。"""
+        return bool((self.always_show or self.manual_show or self.long_display)
                     and not self.tray_force_hidden and not self._user_minimized)
 
-    def _update_presence(self, offer_active: bool, now: float) -> bool:
-        """按候选事件决定是否显示；候选关闭后仅为已弹出的自动视图保留3秒。
+    def _update_presence(self, candidate_active: bool, now: float) -> bool:
+        """按蓝方块确认的候选界面状态显示，关闭后仅为自动弹出的浮窗保留3秒。
 
-        启动/普通对局不显示。手动显示或手动最小化/隐藏只在用户操作后生效，
-        自动收回不会覆盖主动查看；新候选轮次会重新允许自动弹出。
+        长显开启时持续显示，手动隐藏/最小化仍优先且不会被新一轮候选打断；
+        长显关闭时无论哪块屏幕都按候选题驱动，新轮次会重新允许自动弹出。
         """
         retracting = self._retract_at is not None
-        if offer_active:
+        if candidate_active:
             self._retract_at = None
             if retracting:
-                self.logger.info("ui: offer reappeared; auto-retract canceled")
+                self.logger.info("ui: candidate screen reappeared; auto-retract canceled")
             if not self._offer_active:
-                # 新一轮候选：清除上一轮的手动抑制，允许自动恢复完整浮窗。
+                # 长显关闭时，新一轮候选清除上一轮的手动抑制，允许重新自动弹出。
                 self._auto_suppressed = False
-                self.tray_force_hidden = False
-                self._user_minimized = False
-                self.logger.info("ui: offer detected; auto-showing full recommendation")
+                if not self.long_display:
+                    self.tray_force_hidden = False
+                    self._user_minimized = False
+                self.logger.info("ui: candidate screen active (blue button); long_display=%s",
+                                 "on" if self.long_display else "off")
             self._offer_active = True
         elif self._offer_active:
             self._offer_active = False
             self._auto_suppressed = False
-            if self.visible and not self._manual_view_requested():
+            if self.visible and not self._persistent_view_requested():
                 self._retract_at = now + AUTO_RETRACT_SECONDS
-                self.logger.info("ui: offer cleared; auto-retract in %.1fs", AUTO_RETRACT_SECONDS)
+                self.logger.info("ui: candidate screen closed; auto-retract in %.1fs", AUTO_RETRACT_SECONDS)
             else:
                 self._retract_at = None
 
-        if self._retract_at is not None and not offer_active:
+        if self._retract_at is not None and not candidate_active:
             if now >= self._retract_at:
                 self._retract_at = None
                 self.logger.info("ui: auto-retract timer elapsed; minimizing")
@@ -301,12 +444,12 @@ class CoachWindow:
                 # 收回期内用户已手动最小化/隐藏，不再保留或自动恢复。
                 self._retract_at = None
 
-        manual = self._manual_view_requested()
-        auto_offer = bool(offer_active and not self._auto_suppressed
+        persistent = self._persistent_view_requested()
+        auto_offer = bool(candidate_active and not self._auto_suppressed
                           and not self.tray_force_hidden and not self._user_minimized)
         grace = bool(self._retract_at is not None and self.visible
                      and not self.tray_force_hidden and not self._user_minimized)
-        return manual or auto_offer or grace
+        return persistent or auto_offer or grace
 
     def _tick(self) -> None:
         if self._stopped:
@@ -327,7 +470,20 @@ class CoachWindow:
             rev, game, offer, vision, _, selected_ids, last_offer, auto_status, offer_history = self.shared.snapshot()
             self._auto_status = auto_status
             self._offer_history = offer_history
-            active = self._update_presence(offer is not None, time.monotonic())
+            now = time.monotonic()
+            self._sync_screen_relation()
+            # 显隐由独立蓝方块监测驱动；OCR只负责补全候选内容。
+            # 蓝方块监测不可用时回退到旧的OCR候选触发，保证仍可显示。
+            presence_available = self.shared.presence_available()
+            presence_open = self.shared.candidate_screen_open()
+            candidate_active = presence_open if presence_available else (offer is not None)
+            if candidate_active and offer is not None:
+                self._presence_offer = offer
+            if not candidate_active:
+                self._presence_offer = None
+            display_offer = self._presence_offer if candidate_active else None
+            candidate_pending = bool(candidate_active and display_offer is None)
+            active = self._update_presence(candidate_active, now)
             if active:
                 was_visible = self.visible
                 if not was_visible:
@@ -337,11 +493,12 @@ class CoachWindow:
                     # 新一轮显示：强制展开并刷新一次。
                     self.collapsed = False
                     rev = -1
-                if offer is not None and self.collapsed:
+                if candidate_active and self.collapsed:
                     self.collapsed = False
                     rev = -1
                 if rev != self._last_rev:
-                    self._render(game, offer, vision, selected_ids, last_offer)
+                    self._render(game, display_offer, vision, selected_ids, last_offer,
+                                 candidate_pending=candidate_pending)
                     self._last_rev = rev
                 now = time.monotonic()
                 if now - self._last_topmost > 1.5:
@@ -357,6 +514,7 @@ class CoachWindow:
                 self._last_active = False
                 self._last_rev = -2
             self._last_active = bool(active)
+            self._sync_dock(now)
         except Exception:
             self.logger.exception("ui tick failed")
         if not self._stopped:
@@ -411,11 +569,12 @@ class CoachWindow:
         return tk.Label(parent, text=text, font=_font(size, weight), fg=fg, bg=bg, **kw)
 
     def _button(self, parent, text: str, command, **kw) -> tk.Label:
-        lab = tk.Label(parent, text=text, font=_font(11), fg=MUTED, bg=BG, cursor="hand2",
+        normal_fg = kw.pop("fg", MUTED)
+        lab = tk.Label(parent, text=text, font=_font(11), fg=normal_fg, bg=BG, cursor="hand2",
                        padx=6, pady=1, **kw)
         lab.bind("<Button-1>", lambda _e: command())
         lab.bind("<Enter>", lambda _e: lab.configure(fg=TEXT))
-        lab.bind("<Leave>", lambda _e: lab.configure(fg=MUTED))
+        lab.bind("<Leave>", lambda _e: lab.configure(fg=normal_fg))
         return lab
 
     def _section_header(self, parent, title: str, subtitle: str = "", bg: str = BG) -> tk.Frame:
@@ -430,10 +589,12 @@ class CoachWindow:
 
     # ---------- render ----------
     def _render(self, game: GameInfo, offer: OfferInfo | None, vision: str,
-                selected_ids: tuple[int, ...] = (), last_offer: OfferInfo | None = None) -> None:
+                selected_ids: tuple[int, ...] = (), last_offer: OfferInfo | None = None,
+                *, candidate_pending: bool = False) -> None:
         for child in self.surface.winfo_children():
             child.destroy()
-        self.outer.configure(bg=GOLD if offer else BORDER)
+        candidate_visual = bool(offer is not None or candidate_pending)
+        self.outer.configure(bg=GOLD if candidate_visual else BORDER)
         self.surface.configure(bg=BG)
         bundle = self.meta.champion(game.champion_id) if game.champion_id is not None else None
         top = tk.Frame(self.surface, bg=BG)
@@ -444,12 +605,17 @@ class CoachWindow:
         self._bind_drag(brand)
         close_btn = self._button(top, "✕", self.close)
         close_btn.pack(side="right", padx=(0, 0))
+        hide_btn = self._button(top, "隐藏", self.toggle_from_tray)
+        hide_btn.pack(side="right", padx=(0, 4))
+        long_btn = self._button(top, "长显:开" if self.long_display else "长显:关", self._toggle_long_display,
+                                fg=GOLD if self.long_display else MUTED)
+        long_btn.pack(side="right", padx=(0, 4))
         collapse_btn = self._button(top, "＋" if self.collapsed else "－", self._toggle_collapse)
         collapse_btn.pack(side="right", padx=(0, 4))
 
         if self.collapsed:
             status = f"{bundle.name} · 对局监控中" if bundle else "对局监控中"
-            if offer:
+            if candidate_visual:
                 status = "海克斯已弹出"
             self._label(top, f"  {status}", size=9, fg=SUBTLE).pack(side="left")
             self._apply_geometry()
@@ -457,6 +623,8 @@ class CoachWindow:
 
         if offer:
             self._status_chip(top, "◆ 海克斯已弹出", GOLD, GOLD_DARK).pack(side="right", padx=(0, 10))
+        elif candidate_pending:
+            self._status_chip(top, "◆ 正在识别候选", GOLD, GOLD_DARK).pack(side="right", padx=(0, 10))
         elif game.in_game:
             self._status_chip(top, "● 对局监控中", GREEN, "#123428").pack(side="right", padx=(0, 10))
         elif game.phase == "champ_select":
@@ -465,7 +633,7 @@ class CoachWindow:
             self._status_chip(top, "● 待命中", SUBTLE, PANEL_LIGHT).pack(side="right", padx=(0, 10))
 
         if bundle is not None:
-            self._render_hero(bundle, offer is not None, game)
+            self._render_hero(bundle, candidate_visual, game)
         elif game.in_game:
             self._render_unknown_hero()
 
@@ -474,6 +642,8 @@ class CoachWindow:
         advice = loadout.context if loadout is not None else analyze_context(self.meta, None, game.enemies) if game.enemies else None
         if offer is not None:
             self._render_offer(bundle, offer, advice, loadout, selected_ids)
+        elif candidate_pending:
+            self._render_offer_pending()
         elif bundle is not None:
             self._render_game_plan(bundle, advice, loadout, selected_ids, last_offer,
                                    from_lcu=(game.phase == "champ_select"))
@@ -736,6 +906,17 @@ class CoachWindow:
                         justify="left").pack(anchor="w", pady=(3, 0))
 
     # ---------- live augment offer view ----------
+    def _render_offer_pending(self) -> None:
+        """蓝方块已确认候选存在，但OCR尚未返回卡名时的即时占位视图。"""
+        body = tk.Frame(self.surface, bg=BG)
+        body.pack(fill="x", padx=18, pady=(0, 14))
+        banner = tk.Frame(body, bg=GOLD_DARK)
+        banner.pack(fill="x", pady=(0, 8))
+        self._label(banner, "◆ 已检测到海克斯候选", size=12, weight="bold", fg=GOLD, bg=GOLD_DARK,
+                    padx=12, pady=10).pack(anchor="w")
+        self._label(body, "正在识别候选文字，请稍候…", size=11, weight="bold", fg=TEXT).pack(anchor="w", pady=(4, 0))
+        self._label(body, "识别完成后会自动显示推荐。", size=9, fg=SUBTLE).pack(anchor="w", pady=(4, 0))
+
     def _render_offer(self, bundle: ChampionBundle | None, offer: OfferInfo,
                       advice: ContextAdvice | None = None, loadout: LoadoutAdvice | None = None,
                       selected_ids: tuple[int, ...] = ()) -> None:

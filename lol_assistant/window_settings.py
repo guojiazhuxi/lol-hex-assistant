@@ -13,6 +13,22 @@ DEFAULT_POSITION = (24, 96)
 WINDOW_WIDTH = 464
 
 
+def monitor_count() -> int:
+    """当前虚拟桌面上的显示器数量；查询失败时按单屏处理。"""
+    try:
+        import ctypes
+
+        count = int(ctypes.windll.user32.GetSystemMetrics(80))  # SM_CMONITORS
+    except Exception:
+        try:
+            import win32api
+
+            count = int(win32api.GetSystemMetrics(80))
+        except Exception:
+            return 1
+    return max(1, count)
+
+
 def _virtual_bounds() -> tuple[int, int, int, int]:
     """整个虚拟桌面的 (left, top, width, height)，多屏时包含负坐标。"""
     try:

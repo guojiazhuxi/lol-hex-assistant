@@ -62,6 +62,9 @@ class SharedState:
         self._vision_status = "待命"
         self._started_at = time.time()
         self.runtime_file = runtime_file
+        self._candidate_screen_open = False
+        self._candidate_screen_score = 0.0
+        self._presence_available = False
         self._expected_restore_game_id: int | None = None
         self._restore_needs_game_id = False
         if runtime_file is not None and restore_recent:
@@ -170,6 +173,8 @@ class SharedState:
                     self._selected = ()
                     self._auto_status = "待机"
                     self._auto_priority = 0
+                    self._candidate_screen_open = False
+                    self._candidate_screen_score = 0.0
                 # 同一局只更新时间，不必每秒重绘界面。
                 self._rev += 1
                 emit = True
@@ -305,6 +310,44 @@ class SharedState:
         with self._lock:
             return self._offer
 
+    def set_presence_available(self, available: bool) -> bool:
+        """蓝方块常驻检测是否可用；不可用时界面回退到OCR offer触发。"""
+        with self._lock:
+            available = bool(available)
+            changed = available != self._presence_available
+            self._presence_available = available
+            if not available:
+                if self._candidate_screen_open:
+                    changed = True
+                self._candidate_screen_open = False
+                self._candidate_screen_score = 0.0
+            if changed:
+                self._rev += 1
+        if changed:
+            self._write_runtime()
+        return changed
+
+    def presence_available(self) -> bool:
+        with self._lock:
+            return self._presence_available
+
+    def set_candidate_screen(self, opened: bool, score: float = 0.0) -> bool:
+        """由独立的蓝方块检测线程发布候选界面是否打开，不等待OCR。"""
+        with self._lock:
+            opened = bool(opened)
+            self._candidate_screen_score = float(score)
+            changed = opened != self._candidate_screen_open
+            if changed:
+                self._candidate_screen_open = opened
+                self._rev += 1
+        if changed:
+            self._write_runtime()
+        return changed
+
+    def candidate_screen_open(self) -> bool:
+        with self._lock:
+            return self._candidate_screen_open
+
     def _session_phase(self) -> str:
         return self._game.phase
 
@@ -332,6 +375,9 @@ class SharedState:
                 "selected_augments": list(self._selected),
                 "auto_detection": self._auto_status,
                 "vision": self._vision_status,
+                "candidate_screen_open": self._candidate_screen_open,
+                "candidate_button_score": round(self._candidate_screen_score, 4),
+                "presence_available": self._presence_available,
                 "revision": self._rev,
             }
         try:
