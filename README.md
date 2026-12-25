@@ -13,7 +13,7 @@
 
 ## 功能
 
-- **自动识别已选海克斯卡牌（主要功能）**：识别三张或四张候选；你在游戏里正常点击选择后，自动判断你最终拿到的是哪一张，把海克斯ID写入「本局已选海克斯」，并马上用于推荐排序和出装更新。它**不会替你选卡或刷新**，不监听、不模拟键鼠；识别只读屏幕像素，不读取游戏隐藏状态。实际效果可能受分辨率、地图光效、皮肤或游戏UI变化影响，不保证每局100%正确；漏记可手动补选，误记可点撤销，也可设置 `LOL_COACH_SELECTION_AUTO=0` 关闭。
+- **自动识别已选海克斯卡牌（主要功能）**：识别三张或四张候选；你在游戏里正常点击选择后，自动判断你最终拿到的是哪一张，把海克斯ID写入「本局已选海克斯」，并马上用于推荐排序和出装更新。选完立即进入后续属性加成卡片界面时，会凭新界面的一整行卡片标题确认上一轮选完，不再因底部蓝按钮仍在而误判为“手动收起”导致漏记。它**不会替你选卡或刷新**，不监听、不模拟键鼠；识别只读屏幕像素，不读取游戏隐藏状态。实际效果可能受分辨率、地图光效、皮肤或游戏UI变化影响，不保证每局100%正确；漏记可手动补选，误记可点撤销，也可设置 `LOL_COACH_SELECTION_AUTO=0` 关闭。
 - **候选识别**：识别三/四选一候选名称；支持单个槽位刷新，刷新后立即显示新卡牌。
 - **对局状态**：读取官方 Live Client Data API，识别当前英雄、敌方阵容与敌我装备。
 - **出装建议**：结合英雄本命统计、已选强化符文、敌我阵容和已购买装备推荐六件路线；心之钢等小件会推动推荐向坦克路线调整。
@@ -38,7 +38,7 @@
 
 ## 开箱即用便携版（Windows，无需安装Python）
 
-前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.5.4-win64.exe`**（约109.6 MB）。
+前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.5.5-win64.exe`**（约109.6 MB）。
 
 - 系统要求：Windows 10/11 64位；不需要安装Python、pip或任何依赖；
 - EXE已包含Python解释器、Tk、OpenCV、ONNX Runtime、RapidOCR模型、系统托盘组件与全部游戏元数据；
@@ -46,7 +46,7 @@
 - 放到任意可写目录即可，不需要项目源码；
 - 运行数据写入`%LOCALAPPDATA%\HexAssistant\`：`logs\assistant.log`、`logs\runtime.json`、`logs\selection-debug.jsonl`、`config\window.json`；可用环境变量`HEX_ASSISTANT_HOME`覆盖数据目录；
 - 这是本地构建的未签名程序，首次下载可能被Windows SmartScreen或杀毒软件提示；请只从本仓库Releases下载并自行核对SHA-256；
-- SHA-256：`91263d9f922432d9140c5265c89464ad265728cb2e8658d2dce04c65f10e1da6`。
+- SHA-256：`fade74f30e63684fa0c4379fd331a62cbbd15f6c2c43723bf7e3a60a8ae27174`。
 
 如果希望从源码运行或自行重新打包，继续看下面的步骤。
 

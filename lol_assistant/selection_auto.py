@@ -73,6 +73,9 @@ ACTIVE_BUTTON_PRESENT_THRESHOLD = 0.36
 # 弱反弹只记诊断，不重置首次消失时间。真实短暂回到0.99的轮次仍可恢复。
 BUTTON_RESTORE_THRESHOLD = BUTTON_SCORE_THRESHOLD
 HOVER_FALLBACK_MAX_AGE = 3.5
+# OCR读到后续卡片标题行时，用它确认上一轮已选完；只接受本轮海克斯开始之后、
+# 且足够新的证据。OCR清空确认需连续数帧，故窗口覆盖最后几帧的观察时间。
+OTHER_SCREEN_EVIDENCE_MAX_AGE = 3.0
 DEBUG_LOG_PATH = app_home() / "logs" / "selection-debug.jsonl"
 
 
@@ -266,6 +269,20 @@ def update_button_presence(state: dict, score: float, now: float) -> str | None:
     return None
 
 
+def other_screen_evidence_fresh(titles: tuple[str, ...], observed_at: float,
+                                round_started: float, now: float) -> bool:
+    """后续卡片标题行是否足以佐证本轮已结束：非空、属于本轮、观察时间足够新。"""
+    if not titles:
+        return False
+    try:
+        at = float(observed_at)
+        started = float(round_started)
+        current = float(now)
+    except (TypeError, ValueError):
+        return False
+    return at >= started and current - at <= OTHER_SCREEN_EVIDENCE_MAX_AGE
+
+
 class SelectionAnimationDetector(threading.Thread):
     def __init__(self, shared: SharedState, stop_event: threading.Event, logger,
                  pause_event: threading.Event | None = None):
@@ -400,8 +417,19 @@ class SelectionAnimationDetector(threading.Thread):
                                top_samples=sorted(round_samples, key=lambda x: -x["ratio"])[:8],
                                last_samples=list(round_samples)[-5:], offer_updates=round_offer_updates)
                 if pending is not None:
+                    # 候选消失后，OCR若已读到另一组高置信卡片标题，说明上一轮已结束并
+                    # 进入后续界面（例如属性锻造器）。此时蓝按钮仍可能高分，不能再用它
+                    # 否决；优先提交刚才的待提交卡位。正常的蓝按钮下降路径保持不变。
+                    evidence_titles, evidence_at = self.shared.other_title_row_evidence()
+                    if (not pending.get("other_title_row")
+                            and other_screen_evidence_fresh(evidence_titles, evidence_at, round_started, now)):
+                        pending["other_title_row"] = tuple(evidence_titles)
+                        pending["other_title_evidence_at"] = evidence_at
+                        self.logger.info("selection-auto: other card title row observed titles=%s; confirming previous selection",
+                                         list(evidence_titles))
                     # 蓝色按钮出现＝玩家只是收起了候选界面，绝不是选中，立即否决并忘掉本轮。
-                    if now >= pending.get("next_indicator_check", 0.0) and self._button_template is not None:
+                    if (not pending.get("other_title_row")
+                            and now >= pending.get("next_indicator_check", 0.0) and self._button_template is not None):
                         pending["next_indicator_check"] = now + 0.14
                         if cached_rect is None:
                             cached_rect = find_game_client_rect()
@@ -431,18 +459,21 @@ class SelectionAnimationDetector(threading.Thread):
                                 pending["indicator_checks"] += 1
                             except Exception:
                                 pass
-                    if now - pending["started"] >= CLOSE_SETTLE_SECONDS and pending.get("indicator_checks", 0) >= 3:
+                    other_confirmed = bool(pending.get("other_title_row"))
+                    if other_confirmed or (now - pending["started"] >= CLOSE_SETTLE_SECONDS
+                                           and pending.get("indicator_checks", 0) >= 3):
                         ids = pending["ids"]
                         idx = int(pending["index"])
                         if 0 <= idx < len(ids):
                             aid = int(ids[idx])
                             changed = self.shared.auto_select_augment(aid)
                             self.shared.set_auto_status("自动识别：屏幕卡位已确认", priority=2)
-                            self.logger.info("selection-auto: COMMIT slot=%s augment=%s name=%s final_ids=%s hover_snapshot_ids=%s hover_age_ms=%s min_button_score=%s new=%s",
+                            confirmation = "other-title-row" if other_confirmed else "button-closed"
+                            self.logger.info("selection-auto: COMMIT slot=%s augment=%s name=%s final_ids=%s hover_snapshot_ids=%s hover_age_ms=%s min_button_score=%s confirmation=%s new=%s",
                                              idx, aid, pending["names"][idx] if idx < len(pending["names"]) else "?",
                                              list(ids), pending.get("hover_snapshot_ids"),
                                              int((pending["started"] - pending["at"]) * 1000),
-                                             pending.get("last_indicator_score"), changed)
+                                             pending.get("last_indicator_score"), confirmation, changed)
                             debug.emit("commit", round=round_seq, slot=idx, augment_id=aid,
                                        augment_name=pending["names"][idx] if idx < len(pending["names"]) else "?",
                                        final_ids=list(ids), final_names=list(pending["names"]),
@@ -451,7 +482,11 @@ class SelectionAnimationDetector(threading.Thread):
                                        indicator_checks=pending.get("indicator_checks"),
                                        min_button_score=pending.get("last_indicator_score"),
                                        sampled_frames=len(round_samples),
-                                       peak_ratio=round(round_max_ratio, 3), peak_ratio_slot=round_max_ratio_slot, new=changed)
+                                       peak_ratio=round(round_max_ratio, 3), peak_ratio_slot=round_max_ratio_slot,
+                                       confirmation=confirmation,
+                                       other_title_row=list(pending.get("other_title_row") or ()), new=changed)
+                            if other_confirmed:
+                                self.shared.clear_other_title_row()
                         pending, last_hover, frozen_ids, frozen_names, round_key = None, None, None, (), None
                         baseline_history.clear()
                         reset_button_tracking()

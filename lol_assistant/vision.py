@@ -26,6 +26,85 @@ UPSCALE = 2
 OCR_TARGET_WIDTH = 3584
 MIN_COLUMNS = 2
 MIN_TEXT_SCORE = 0.45
+# “后续卡片标题行”证据的保守门槛：属性界面的三张标题实测OCR置信度约0.99，
+# 而普通对局HUD带入标题带的零散文字置信度约0.6–0.8、位置也不成行。
+OTHER_TITLE_MIN_SCORE = 0.90
+OTHER_TITLE_ROW_TOLERANCE = 0.008
+OTHER_TITLE_COLUMN_GAP = 0.10
+OTHER_TITLE_MIN_COLUMNS = 3
+OTHER_TITLE_MIN_SPAN = 0.25
+# 卡牌标题行实际位于gy≈0.411–0.412；属性类型标签(gy≈0.435)、商店文字(gy≈0.420)
+# 和普通HUD零散文字都不算标题证据。
+OTHER_TITLE_MIN_GY = 0.400
+OTHER_TITLE_MAX_GY = 0.418
+# 卡牌标题是等距排列、整体关于屏幕中线对称的。实机标题相邻间距约0.191；
+# 商店的“核心装备/500/100”虽然同处一带，但间距约0.317/0.129，不均匀。
+OTHER_TITLE_MAX_GAP_DIFF = 0.035
+OTHER_TITLE_CENTER_TOLERANCE = 0.04
+# 单条标题若有高置信海克斯匹配（常见为精确/归一化命中，约1.0），按“可能仍是海克斯”
+# 处理，不把它所在的一行当作后续界面证据。属性标题弱误配到「坚不可破」仅约0.82，
+# 不应因此丢掉整行证据；真正的属性选项OCR置信度约0.99。
+OTHER_TITLE_SUPPRESS_MATCH = 0.90
+
+
+@dataclass(frozen=True)
+class TitleCell:
+    """标题带中一条高置信OCR文字及其整屏归一化中心。"""
+    text: str
+    score: float
+    gx: float
+    gy: float
+
+
+def find_other_title_row(cells: list[TitleCell]) -> tuple[str, ...]:
+    """找最上方一行完整的三列以上标题，只返回其原文，不在这里做海克斯关键词/ID判断。
+
+    调用方只在整帧没有形成合格海克斯候选组时使用本结果。真实属性界面的
+    「坚不可摧碎片」会弱匹配到海克斯「坚不可破」，所以“单条文字模糊命中字典”
+    不能否决这一行证据；必须由完整候选组（至少两张不同海克斯）来否决。
+    """
+    confident: list[TitleCell] = []
+    for cell in cells:
+        if float(cell.score) < OTHER_TITLE_MIN_SCORE:
+            continue
+        if not (0.17 <= float(cell.gx) <= 0.83):
+            continue
+        if not (OTHER_TITLE_MIN_GY <= float(cell.gy) <= OTHER_TITLE_MAX_GY):
+            continue
+        compact = re.sub(r"\s+", "", str(cell.text))
+        if sum(1 for ch in compact if ch.isalnum()) < 2:
+            continue
+        if not re.search(r"[\u4e00-\u9fff]", compact):
+            continue
+        confident.append(cell)
+    confident.sort(key=lambda c: (c.gy, c.gx))
+    clusters: list[list[TitleCell]] = []
+    for cell in confident:
+        if not clusters or abs(cell.gy - clusters[-1][0].gy) > OTHER_TITLE_ROW_TOLERANCE:
+            clusters.append([cell])
+        else:
+            clusters[-1].append(cell)
+    if not clusters:
+        return ()
+    # 只看最上方一行：标题在上、类型/标签在下，避免把属性标签行误当标题行。
+    top = sorted(clusters[0], key=lambda c: c.gx)
+    columns: list[TitleCell] = []
+    for cell in top:
+        if columns and cell.gx - columns[-1].gx < OTHER_TITLE_COLUMN_GAP:
+            continue
+        columns.append(cell)
+    if len(columns) < OTHER_TITLE_MIN_COLUMNS:
+        return ()
+    if len({re.sub(r"\s+", "", str(c.text)) for c in columns}) < OTHER_TITLE_MIN_COLUMNS:
+        return ()
+    if columns[-1].gx - columns[0].gx < OTHER_TITLE_MIN_SPAN:
+        return ()
+    gaps = [b.gx - a.gx for a, b in zip(columns, columns[1:])]
+    if max(gaps) - min(gaps) > OTHER_TITLE_MAX_GAP_DIFF:
+        return ()
+    if abs((columns[0].gx + columns[-1].gx) / 2.0 - 0.5) > OTHER_TITLE_CENTER_TOLERANCE:
+        return ()
+    return tuple(str(c.text).strip() for c in columns)
 
 
 @dataclass(frozen=True)
@@ -37,6 +116,8 @@ class Observation:
     ocr_ms: int = 0
     raw_texts: tuple[str, ...] = ()
     frame_size: tuple[int, int] = (0, 0)
+    # 标题带中完整但不是合格海克斯候选组的一行标题；只作为“进入后续卡片界面”的证据。
+    other_title_row: tuple[str, ...] = ()
 
 
 class SlotConsensus:
@@ -182,6 +263,7 @@ class AugmentVision:
         rx, ry, rw, rh = TITLE_ROI
         candidates = []
         raw_texts = []
+        title_cells: list[TitleCell] = []
         for item in rows:
             try:
                 box, text, score = item[0], str(item[1]), float(item[2])
@@ -199,6 +281,7 @@ class AugmentVision:
             # 标题中心在卡面中间附近；排除两侧提示文字和极靠边的内容。
             if not (0.17 <= gx <= 0.83):
                 continue
+            title_cells.append(TitleCell(text=text, score=score, gx=gx, gy=gy))
             aid, match_score = self.meta.match_augment_text(text)
             if aid is None:
                 continue
@@ -231,7 +314,15 @@ class AugmentVision:
         best_group.sort(key=lambda c: c["gx"])
         ms = int((time.perf_counter() - t0) * 1000)
         if len(best_group) < MIN_COLUMNS:
-            return Observation(ocr_ms=ms, raw_texts=tuple(raw_texts), frame_size=frame_size)
+            # 没有形成“至少两张不同海克斯”的合格候选组。若此时标题带最上方是
+            # 一行三列以上、高置信且互不相同的标题，把它作为后续卡片界面的证据；
+            # 典型的弱误匹配（如“坚不可摧碎片”以0.82→坚不可破）不会否决这行证据。
+            # 但只要有一条高置信海克斯匹配，就可能是换批次时只读出一张的候选项，保守地
+            # 不作为后续界面证据。
+            strong_augment = any(float(c["match"]) >= OTHER_TITLE_SUPPRESS_MATCH for c in candidates)
+            other_row = () if strong_augment else find_other_title_row(title_cells)
+            return Observation(ocr_ms=ms, raw_texts=tuple(raw_texts), frame_size=frame_size,
+                               other_title_row=other_row)
         names = tuple(str(self.meta.augments_by_id[c["id"]]["name"]) for c in best_group)
         return Observation(
             names=names,
@@ -299,17 +390,22 @@ def vision_worker(
     empties = 0
     suppressed: set[str] = set()
     last_log_sig = None
+    last_other_log: tuple[str, ...] | None = None
     slot_consensus = SlotConsensus()
     last_frame_size: tuple[int, int] | None = None
     try:
         while not stop_event.is_set():
             if pause_event is not None and pause_event.is_set():
                 shared.set_vision_status("已暂停 · 托盘可恢复")
+                shared.clear_other_title_row()
+                last_other_log = None
                 stop_event.wait(0.15)
                 continue
             game = shared.game()
             if not game.in_game:
                 shared.set_offer(None)
+                shared.clear_other_title_row()
+                last_other_log = None
                 last_raw, stable, empties = None, 0, 0
                 shared.set_vision_status("待命 · 等待对局")
                 stop_event.wait(0.25)
@@ -328,6 +424,17 @@ def vision_worker(
                 logger.info("vision: auto-detected game client %sx%s profile=%s aspect=%s supported=%s",
                             resolution.width, resolution.height, resolution.profile,
                             resolution.aspect, resolution.supported)
+            if obs.names:
+                # 已形成合格海克斯候选组（包括换了一批）：后续界面证据必须作废。
+                shared.clear_other_title_row()
+                last_other_log = None
+            elif obs.other_title_row:
+                shared.set_other_title_row(obs.other_title_row)
+                if obs.other_title_row != last_other_log:
+                    logger.info("vision: non-augment card title row titles=%s", list(obs.other_title_row))
+                    last_other_log = obs.other_title_row
+            else:
+                last_other_log = None
             current = shared.offer()
             if obs.names:
                 observed_set = set(obs.names)

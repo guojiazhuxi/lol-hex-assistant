@@ -55,6 +55,10 @@ class SharedState:
         self._offer: OfferInfo | None = None
         self._last_offer: OfferInfo | None = None
         self._offer_history: list[OfferInfo] = []
+        # OCR最近看到的一行“非海克斯候选”的高置信卡片标题，以及看到它的单调时钟时刻。
+        # 只用于佐证上一轮海克斯已完成、进入了后续卡片界面；不写入已选海克斯。
+        self._other_title_row: tuple[str, ...] = ()
+        self._other_title_row_at = 0.0
         self._selected: tuple[int, ...] = ()
         self._auto_status = "待机"
         self._auto_priority = 0
@@ -170,6 +174,8 @@ class SharedState:
                     self._offer = None
                     self._last_offer = None
                     self._offer_history = []
+                    self._other_title_row = ()
+                    self._other_title_row_at = 0.0
                     self._selected = ()
                     self._auto_status = "待机"
                     self._auto_priority = 0
@@ -193,6 +199,9 @@ class SharedState:
             was_active = self._offer is not None
             self._offer = offer
             if offer is not None:
+                # 只要重新出现合格的海克斯候选（例如换了一批），旧的后续界面证据立即失效。
+                self._other_title_row = ()
+                self._other_title_row_at = 0.0
                 self._last_offer = offer
                 same_as_last = bool(self._offer_history and tuple(self._offer_history[-1].ids) == tuple(offer.ids))
                 if was_active and self._offer_history:
@@ -309,6 +318,27 @@ class SharedState:
     def offer(self) -> OfferInfo | None:
         with self._lock:
             return self._offer
+
+    def set_other_title_row(self, titles: tuple[str, ...]) -> None:
+        """发布最近一帧识别到的高置信后续卡片标题行（原始文本，不做海克斯字典匹配）。"""
+        cleaned = tuple(str(x).strip() for x in titles if str(x).strip())
+        with self._lock:
+            if not cleaned:
+                self._other_title_row = ()
+                self._other_title_row_at = 0.0
+                return
+            self._other_title_row = cleaned
+            self._other_title_row_at = time.monotonic()
+
+    def clear_other_title_row(self) -> None:
+        with self._lock:
+            self._other_title_row = ()
+            self._other_title_row_at = 0.0
+
+    def other_title_row_evidence(self) -> tuple[tuple[str, ...], float]:
+        """返回(最近标题行, 观察到它的time.monotonic()时刻)；没有证据时返回空元组和0。"""
+        with self._lock:
+            return self._other_title_row, self._other_title_row_at
 
     def set_presence_available(self, available: bool) -> bool:
         """蓝方块常驻检测是否可用；不可用时界面回退到OCR offer触发。"""
