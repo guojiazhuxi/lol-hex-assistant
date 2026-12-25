@@ -4,12 +4,16 @@ import sys
 import unittest
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lol_assistant.candidate_presence import CandidateButtonTracker  # noqa: E402
+from lol_assistant.candidate_presence import CandidateButtonTracker, sample_button_score  # noqa: E402
 from lol_assistant.live_client import GameInfo  # noqa: E402
+from lol_assistant.selection_auto import BUTTON_TEMPLATE_PATH  # noqa: E402
 from lol_assistant.state import SharedState  # noqa: E402
 
 
@@ -83,6 +87,41 @@ class CandidateButtonTrackerTests(unittest.TestCase):
         for score, expected in observations:
             self.assertEqual(tracker.update(score), expected, score)
         self.assertFalse(tracker.active)
+
+    def test_mss_screenshot_conversion_returns_real_high_score(self):
+        """回归2026-12-25：mss ScreenShot不可直接切片；漏np.asarray会使线程永远0分。"""
+        template = cv2.imread(str(BUTTON_TEMPLATE_PATH), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(template)
+        w, h = 2560, 1440
+        roi_w = int(w * 0.61) - int(w * 0.39)
+        roi_h = int(h * 0.86) - int(h * 0.70)
+        canvas = np.zeros((roi_h, roi_w, 4), dtype=np.uint8)
+        th, tw = template.shape[:2]
+        canvas[:th, :tw, :3] = template
+
+        class ScreenShotLike:
+            # 与当前mss一致：支持np.asarray，但本身不可下标切片。
+            def __array__(self, dtype=None):
+                return np.asarray(canvas, dtype=dtype)
+
+            def __getitem__(self, item):
+                raise TypeError("'ScreenShot' object is not subscriptable")
+
+        class FakeMss:
+            def __init__(self):
+                self.regions = []
+
+            def grab(self, region):
+                self.regions.append(region)
+                return ScreenShotLike()
+
+        sct = FakeMss()
+        score = sample_button_score(sct, (0, 0, w, h), template)
+        self.assertGreater(score, 0.95)
+        self.assertLessEqual(score, 1.000001)
+        self.assertEqual(len(sct.regions), 1)
+        self.assertEqual(sct.regions[0]["width"], roi_w)
+        self.assertEqual(sct.regions[0]["height"], roi_h)
 
 
 class SharedPresenceStateTests(unittest.TestCase):

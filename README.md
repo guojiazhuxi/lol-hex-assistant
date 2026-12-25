@@ -38,7 +38,7 @@
 
 ## 开箱即用便携版（Windows，无需安装Python）
 
-前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.5.1-win64.exe`**（约109.6 MB）。
+前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.5.2-win64.exe`**（约109.6 MB）。
 
 - 系统要求：Windows 10/11 64位；不需要安装Python、pip或任何依赖；
 - EXE已包含Python解释器、Tk、OpenCV、ONNX Runtime、RapidOCR模型、系统托盘组件与全部游戏元数据；
@@ -46,7 +46,7 @@
 - 放到任意可写目录即可，不需要项目源码；
 - 运行数据写入`%LOCALAPPDATA%\HexAssistant\`：`logs\assistant.log`、`logs\runtime.json`、`logs\selection-debug.jsonl`、`config\window.json`；可用环境变量`HEX_ASSISTANT_HOME`覆盖数据目录；
 - 这是本地构建的未签名程序，首次下载可能被Windows SmartScreen或杀毒软件提示；请只从本仓库Releases下载并自行核对SHA-256；
-- SHA-256：`be134a59c2981aae3306eb631353d94a8f3d6280d1407e4b498d90ac928fe903`。
+- SHA-256：`9ce36985b43909575d455aa79748af2b107e7b7738b07e725c85d56c8d34cb03`。
 
 如果希望从源码运行或自行重新打包，继续看下面的步骤。
 
@@ -185,7 +185,7 @@ tests/test_candidate_presence.py 蓝方块存在滞回、状态发布与清理�
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-测试覆盖数据加载与推荐、装备购买感知、状态恢复（含gameId）、OCR逐槽刷新、亮度错例回放、多卡位置、蓝按钮模板、分辨率归一化，以及独立蓝方块从出现到关闭的滞回、无需OCR即弹出、OCR占位到真实推荐替换、手动收起后保留已识别卡牌、蓝方块关闭3秒收回、按同屏关系初始化长显、关系切换自动开关、人工覆盖保持、隐藏后的游戏屏吸附按钮定位与点击恢复。新增关闭长显→自动最小化→任务栏恢复→重新点击长显的回归用例：第一次关→开恢复由长显保持，第二次开→关立即自动收回。蓝按钮滞回测试回放`坦克引擎`轮次的0.3675弱反弹，验证仍映射到正确卡位与ID。当前84项通过。
+测试覆盖数据加载与推荐、装备购买感知、状态恢复（含gameId）、OCR逐槽刷新、亮度错例回放、多卡位置、蓝按钮模板、分辨率归一化，以及独立蓝方块从出现到关闭的滞回、无需OCR即弹出、OCR占位到真实推荐替换、手动收起后保留已识别卡牌、蓝方块关闭3秒收回、按同屏关系初始化长显、关系切换自动开关、人工覆盖保持、隐藏后的游戏屏吸附按钮定位与点击恢复。新增`mss.ScreenShot`必须转NumPy才能切片的回归用例，防止蓝方块监测线程因异常被吞而永远0分；同时保留任务栏恢复后长显开关与`坦克引擎`弱反弹回放测试。当前85项通过。
 
 ## 致谢
 

@@ -61,6 +61,19 @@ class CandidateButtonTracker:
         return None
 
 
+def sample_button_score(sct, rect: tuple[int, int, int, int], template) -> float:
+    """从mss截图对象取底部ROI并评分；ScreenShot必须先转numpy才能切片。"""
+    l, t, w, h = rect
+    # 与自动选卡共享同一账号实机标定的底部蓝按钮区域。
+    bx0, bx1 = int(w * 0.39), int(w * 0.61)
+    by0, by1 = int(h * 0.70), int(h * 0.86)
+    shot = sct.grab({"left": l + bx0, "top": t + by0,
+                     "width": max(1, bx1 - bx0), "height": max(1, by1 - by0)})
+    broi = np.asarray(shot)
+    bgr = np.ascontiguousarray(broi[:, :, :3])
+    return float(minimized_button_score(bgr, template, client_size=(w, h)))
+
+
 def candidate_presence_worker(shared, stop_event: threading.Event, logger,
                               pause_event: threading.Event | None = None) -> None:
     """游戏内持续采样底部中央蓝色方块，变化时立即写入共享状态。"""
@@ -77,6 +90,7 @@ def candidate_presence_worker(shared, stop_event: threading.Event, logger,
         tracker = CandidateButtonTracker()
         cached_rect: tuple[int, int, int, int] | None = None
         rect_checked_at = 0.0
+        sample_error_logged = False
         shared.set_presence_available(True)
         armed = True
         logger.info("presence: blue-button monitor started interval_ms=%s open_threshold=%.2f close_threshold=%.2f",
@@ -100,16 +114,13 @@ def candidate_presence_worker(shared, stop_event: threading.Event, logger,
                 rect_checked_at = now
             score = 0.0
             if cached_rect is not None:
-                l, t, w, h = cached_rect
-                # 与自动选卡共享同一账号实机标定的底部蓝按钮区域。
-                bx0, bx1 = int(w * 0.39), int(w * 0.61)
-                by0, by1 = int(h * 0.70), int(h * 0.86)
                 try:
-                    broi = sct.grab({"left": l + bx0, "top": t + by0,
-                                     "width": max(1, bx1 - bx0), "height": max(1, by1 - by0)})
-                    bgr = np.ascontiguousarray(broi[:, :, :3])
-                    score = float(minimized_button_score(bgr, template, client_size=(w, h)))
-                except Exception:
+                    score = sample_button_score(sct, cached_rect, template)
+                    sample_error_logged = False
+                except Exception as exc:
+                    if not sample_error_logged:
+                        logger.warning("presence: blue-button sampling failed: %s: %s", type(exc).__name__, exc)
+                        sample_error_logged = True
                     cached_rect = None
                     score = 0.0
             event = tracker.update(score)
