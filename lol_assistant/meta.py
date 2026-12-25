@@ -437,6 +437,19 @@ class MetaRepository:
         # 名称长度至少 3 才允许包含 / 模糊匹配，避免把标签短词误认成异名海克斯。
         if len(k) < 3:
             return None, 0.0
+        # 四字及以上标题中，OCR偶尔把一个形近字认成另一个字，例如
+        # 2026-12-25实局「生机迸发」置信度0.999却被读成「生机进发」。
+        # 等长且只差一个字时，仅当字典里恰好只有一个候选才校正；若有两个
+        # （如三重射击/多重射击），无法判断原字，交回原有模糊逻辑，避免乱猜。
+        if len(k) >= 4:
+            single_glyph = [
+                aid for name_norm, aid in self.augments_by_norm.items()
+                if len(name_norm) == len(k) and sum(a != b for a, b in zip(k, name_norm)) == 1
+            ]
+            if len(single_glyph) == 1:
+                return single_glyph[0], 0.80
+            if len(single_glyph) > 1:
+                return None, 0.0
         best_id: int | None = None
         best_score = 0.0
         try:

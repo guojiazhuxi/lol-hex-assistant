@@ -38,7 +38,7 @@
 
 ## 开箱即用便携版（Windows，无需安装Python）
 
-前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.5.2-win64.exe`**（约109.6 MB）。
+前往 **[GitHub Releases](https://github.com/guojiazhuxi/lol-hex-assistant/releases/latest)** 下载单文件 **`HexAssistant-v1.5.3-win64.exe`**（约109.6 MB）。
 
 - 系统要求：Windows 10/11 64位；不需要安装Python、pip或任何依赖；
 - EXE已包含Python解释器、Tk、OpenCV、ONNX Runtime、RapidOCR模型、系统托盘组件与全部游戏元数据；
@@ -46,7 +46,7 @@
 - 放到任意可写目录即可，不需要项目源码；
 - 运行数据写入`%LOCALAPPDATA%\HexAssistant\`：`logs\assistant.log`、`logs\runtime.json`、`logs\selection-debug.jsonl`、`config\window.json`；可用环境变量`HEX_ASSISTANT_HOME`覆盖数据目录；
 - 这是本地构建的未签名程序，首次下载可能被Windows SmartScreen或杀毒软件提示；请只从本仓库Releases下载并自行核对SHA-256；
-- SHA-256：`9ce36985b43909575d455aa79748af2b107e7b7738b07e725c85d56c8d34cb03`。
+- SHA-256：`eb69536c3596117736beb70e9311cfdb6b32b19393aa7604f4f2a718b285cbcd`。
 
 如果希望从源码运行或自行重新打包，继续看下面的步骤。
 
@@ -109,6 +109,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 2. **分辨率**：`lol_assistant/resolution.py` 自动分类；OCR、亮度ROI、蓝按钮模板均相对实际尺寸计算。
 3. **蓝方块快速显隐**：`candidate_presence.py`独立线程约每100ms匹配底部蓝按钮模板。关闭状态需连续两次达到0.50才确认新候选界面打开；打开后允许0.32以上的动画低分维持显示，连续两次低于0.32才确认界面关闭；关闭后的0.32～0.50弱匹配不会重新弹窗。该线程不等待OCR，直接发布候选界面存在状态给浮窗。
 4. **OCR内容**：蓝方块触发后OCR并发识别卡名；截取标题带并调整输入宽度接近3584像素，置信度高的单槽变化立即发布，低置信度变化需连续两次一致。逐槽刷新不会因其他槽位同时变化而丢失。OCR仅负责卡名、推荐与最终映射，不再决定浮窗弹出或收回。
+   - 对四字及以上卡名，若OCR把一个字误认成形近字，例如实局置信度0.999的「生机迸发」被读成「生机进发」，会检查字典中“等长且只差一个字”的候选；恰好只有一个候选时校正映射，若存在多个候选（如三重射击/多重射击）则拒绝猜测，避免补错卡名。
 5. **亮度/按钮**：自动选卡线程约每125ms读取三/四个内部矩形；HSV的V通道均值，采样密度约固定在每框1万点。同步匹配底部蓝按钮，用于确定最终选择时刻与卡位。
 6. **确认**：蓝按钮消失前最后1秒内选相对自身正常基线增益最高的有效帧；随后等待OCR报告候选清空并继续确认蓝按钮没有持续保留，才写入已选。
    - 蓝按钮监测使用滞回：展开时允许低分维持“仍存在”；连续两次低分才确认消失。消失后只有达到0.50的强匹配才能恢复，0.36～0.50的弱反弹只记录诊断，不重置真正消失时间，避免关闭动画误伤最后1秒悬停窗口。
@@ -148,6 +149,7 @@ tests/test_overlay_presence.py 长显、候选显隐、3秒收回与吸附按钮
 tests/test_display_layout.py  显示器/游戏窗口定位、同屏关系判断与吸附按钮布局测试
 tests/test_selection_button_presence.py 蓝按钮滞回、弱反弹保留首次消失与历史轮次回归测试
 tests/test_candidate_presence.py 蓝方块存在滞回、状态发布与清理测试
+tests/test_ocr_matching.py     形近字误读单字校正、歧义拒识与实局三卡标题回放
 ```
 
 ## 数据与隐私
@@ -185,7 +187,7 @@ tests/test_candidate_presence.py 蓝方块存在滞回、状态发布与清理�
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-测试覆盖数据加载与推荐、装备购买感知、状态恢复（含gameId）、OCR逐槽刷新、亮度错例回放、多卡位置、蓝按钮模板、分辨率归一化，以及独立蓝方块从出现到关闭的滞回、无需OCR即弹出、OCR占位到真实推荐替换、手动收起后保留已识别卡牌、蓝方块关闭3秒收回、按同屏关系初始化长显、关系切换自动开关、人工覆盖保持、隐藏后的游戏屏吸附按钮定位与点击恢复。新增`mss.ScreenShot`必须转NumPy才能切片的回归用例，防止蓝方块监测线程因异常被吞而永远0分；同时保留任务栏恢复后长显开关与`坦克引擎`弱反弹回放测试。当前85项通过。
+测试覆盖数据加载与推荐、装备购买感知、状态恢复（含gameId）、OCR逐槽刷新、亮度错例回放、多卡位置、蓝按钮模板、分辨率归一化，以及独立蓝方块从出现到关闭的滞回、无需OCR即弹出、OCR占位到真实推荐替换、手动收起后保留已识别卡牌、蓝方块关闭3秒收回、按同屏关系初始化长显、关系切换自动开关、人工覆盖保持、隐藏后的游戏屏吸附按钮定位与点击恢复。OCR匹配回归回放实局`生机进发 / 吸元秘术 / 踢踏舞`原始读数并恢复为`生机迸发 / 吸元秘术 / 踢踏舞`三张卡，同时验证歧义名称不会乱猜；继续保留`mss.ScreenShot`转换、任务栏恢复后长显开关与`坦克引擎`弱反弹回放测试。当前90项通过。
 
 ## 致谢
 
