@@ -8,6 +8,7 @@ import html
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,16 @@ def _norm_key(text: str) -> str:
     token = html.unescape(str(text or "")).strip().lower()
     token = re.sub(r"game_character_displayname_", "", token)
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", token)
+
+
+def _title_key(text: str) -> str:
+    """保留标点差异的标题键：NFKC统一全/半角，忽略空白和大小写。
+
+    用于区分「罪恶快感」与「罪恶快感！」这两个真实存在的不同海克斯；
+    不能使用会删除所有标点的_norm_key作为唯一索引。
+    """
+    token = unicodedata.normalize("NFKC", html.unescape(str(text or ""))).strip().lower()
+    return re.sub(r"\s+", "", token)
 
 
 def pct(value: float | None, digits: int = 1) -> str:
@@ -189,11 +200,20 @@ class MetaRepository:
             int(x["id"]): x for x in self.augments_payload.get("data", [])
         }
         self.augments_by_norm: dict[str, int] = {}
+        self.augments_by_exact: dict[str, int] = {}
         self.augment_ids_by_key: dict[str, int] = {}
         for aug in self.augments_by_id.values():
-            key = _norm_key(aug.get("name", ""))
+            name = aug.get("name", "")
+            key = _norm_key(name)
+            title_key = _title_key(name)
+            aid = int(aug["id"])
+            if title_key:
+                self.augments_by_exact[title_key] = aid
             if key:
-                self.augments_by_norm[key] = int(aug["id"])
+                # 去标点后的键冲突时优先保留“标题本身就没有额外标点”的条目：
+                # 罪恶快感→1322，带感叹号的罪恶快感！仍通过精确标题索引→3004。
+                if key not in self.augments_by_norm or title_key == key:
+                    self.augments_by_norm[key] = aid
             raw_key = aug.get("key")
             if isinstance(raw_key, str) and raw_key:
                 self.augment_ids_by_key[raw_key] = int(aug["id"])
@@ -405,7 +425,10 @@ class MetaRepository:
             if isinstance(token, int):
                 aid = token if token in self.augments_by_id else None
             else:
-                aid = self.augments_by_norm.get(_norm_key(token))
+                # 优先保留标点差异，例如 罪恶快感(id1322) 与 罪恶快感！(id3004)。
+                aid = self.augments_by_exact.get(_title_key(token))
+                if aid is None:
+                    aid = self.augments_by_norm.get(_norm_key(token))
             if aid is None or aid in seen:
                 continue
             seen.add(aid)
@@ -428,6 +451,11 @@ class MetaRepository:
 
     def match_augment_text(self, text: str) -> tuple[int | None, float]:
         """把 OCR 标题匹配到已知海克斯；返回 (id, 匹配分)。"""
+        # 先按保留标点的完整标题精确匹配；否则“罪恶快感”会被去标点索引误映射到
+        # “罪恶快感！”。全角/半角感叹号先经NFKC统一。
+        exact_title = self.augments_by_exact.get(_title_key(text))
+        if exact_title is not None:
+            return exact_title, 1.0
         k = _norm_key(text)
         if not k:
             return None, 0.0

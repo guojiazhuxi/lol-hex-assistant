@@ -41,6 +41,43 @@ class AugmentOcrConfusionTests(unittest.TestCase):
         # 三字名不做单字纠错，避免把短标签误当海克斯。
         self.assertEqual(self.meta.match_augment_text("踢踏无"), (None, 0.0))
 
+    def test_punctuation_distinguishes_two_real_auras_with_same_text(self):
+        """罪恶快感(id1322)与罪恶快感！(id3004)是两个不同海克斯，标点不能丢。"""
+        self.assertEqual(self.meta.match_augment_text("罪恶快感"), (1322, 1.0))
+        self.assertEqual(self.meta.match_augment_text("罪恶快感！"), (3004, 1.0))
+        # OCR可能输出半角感叹号；NFKC统一后仍区分带不带标点。
+        self.assertEqual(self.meta.match_augment_text("罪恶快感!"), (3004, 1.0))
+        self.assertEqual(self.meta.augments_by_norm["罪恶快感"], 1322)
+        self.assertEqual(self.meta.augments_by_exact["罪恶快感!"], 3004)
+
+    def test_all_three_one_character_pairs_are_distinct_when_read_exactly(self):
+        # 全量字典审计中仅这三组名称等长且恰好差一个字；精确OCR必须映射到各自ID。
+        for plain, other in (
+            ("大力", "大腕"),
+            ("更万用的瞄准镜", "最万用的瞄准镜"),
+            ("三重射击", "多重射击"),
+        ):
+            a = self.meta.match_augment_text(plain)
+            b = self.meta.match_augment_text(other)
+            self.assertIsNotNone(a[0], plain)
+            self.assertIsNotNone(b[0], other)
+            self.assertNotEqual(a[0], b[0], plain)
+            self.assertEqual(self.meta.augments_by_id[a[0]]["name"], plain)
+            self.assertEqual(self.meta.augments_by_id[b[0]]["name"], other)
+
+    def test_similar_superstring_names_still_match_exactly(self):
+        expected = {
+            "循环往复": 1068,
+            "终极循环往复": 3055,
+            "无限循环往复": 1388,
+            "珠光护手": 1048,
+            "珠光手镯": 3123,
+            "属性叠属性！": 1403,
+            "属性叠属性叠属性！": 1402,
+        }
+        for name, aid in expected.items():
+            self.assertEqual(self.meta.match_augment_text(name), (aid, 1.0), name)
+
     def test_live_title_trio_all_three_match(self):
         raw_titles = ["生机进发", "吸元秘术", "踢踏舞"]
         matched = [self.meta.match_augment_text(text) for text in raw_titles]
