@@ -283,6 +283,26 @@ def other_screen_evidence_fresh(titles: tuple[str, ...], observed_at: float,
     return at >= started and current - at <= OTHER_SCREEN_EVIDENCE_MAX_AGE
 
 
+def reset_incompatible_baseline(history, slot_count: int) -> bool:
+    """候选数量(亮度列数)变化时清掉不兼容基线，返回是否清理。
+
+    实局2026-12-26：三卡基线只有3列，OCR短暂把它当成4张后，旧代码用x[3]取基线
+    直接IndexError杀死整个自动选卡线程。四卡→三卡也必须清，否则会拿四列位置算出的
+    基线套在三列位置上。同数量时保留正常基线，不改变原有判定。
+    """
+    if not history:
+        return False
+    try:
+        count = int(slot_count)
+        incompatible = any(len(row) != count for row in history)
+    except (TypeError, ValueError):
+        incompatible = True
+    if not incompatible:
+        return False
+    history.clear()
+    return True
+
+
 class SelectionAnimationDetector(threading.Thread):
     def __init__(self, shared: SharedState, stop_event: threading.Event, logger,
                  pause_event: threading.Event | None = None):
@@ -294,6 +314,20 @@ class SelectionAnimationDetector(threading.Thread):
         self._button_template = cv2.imread(str(BUTTON_TEMPLATE_PATH), cv2.IMREAD_COLOR)
 
     def run(self) -> None:
+        """线程入口：单帧/采样异常只记录并重启采样循环，不把整局自动选卡线程带走。"""
+        while not self.stop_event.is_set():
+            try:
+                self._run_loop()
+            except Exception as exc:
+                self.logger.exception("selection-auto: sampling loop failed: %s: %s; restarting in 0.3s",
+                                      type(exc).__name__, exc)
+                try:
+                    SelectionDebugLog().emit("worker-restart", error=f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+                self.stop_event.wait(0.3)
+
+    def _run_loop(self) -> None:
         enable_dpi_awareness()
         try:
             sct = mss.MSS()
@@ -606,6 +640,16 @@ class SelectionAnimationDetector(threading.Thread):
             top_values = sorted(values, reverse=True)
             frame_ratio = top_values[0] / (top_values[1] + 1.0)
             frame_top_slot = max(range(len(values)), key=lambda i: values[i])
+            baseline_reset = reset_incompatible_baseline(baseline_history, len(values))
+            if baseline_reset:
+                self.logger.info("selection-auto: card count changed; reset brightness baseline values=%s slots=%s",
+                                 last_values, len(values))
+                debug.emit("baseline-reset", round=round_seq, slots=len(values), values=last_values)
+                # 不同卡位的悬停历史不能混用；旧布局的候选卡位不能拿来映射新布局。
+                hover_events.clear()
+                last_hover = None
+                last_hover_log = None
+                frozen_ids, frozen_names = None, ()
             best_contrast = max(best_contrast, frame_ratio)
             if frame_ratio > round_max_ratio:
                 round_max_ratio = frame_ratio
