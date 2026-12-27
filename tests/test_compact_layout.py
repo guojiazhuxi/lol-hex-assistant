@@ -109,6 +109,18 @@ class CompactGeometryTests(unittest.TestCase):
         self.assertGreaterEqual(rect[1], 660 + 8)
         self.assertLessEqual(rect[3], self.work[3] - 8)
 
+    def test_free_drop_snaps_to_nearest_safe_place_not_fixed_left_corner(self):
+        obstacles = detection_obstacles(self.game)
+        # 松手时已合法：保持在用户放下位置，不强制吸回默认角落。
+        self.assertEqual(nearest_safe_position(1300, 700, 464, 319, self.work, obstacles, 8), (1300, 700))
+        self.assertEqual(nearest_safe_position(1200, 700, 464, 319, self.work, obstacles, 8), (1200, 700))
+        # 落在蓝按钮区：最近的是右下安全区，而不是默认左下。
+        self.assertEqual(nearest_safe_position(900, 760, 464, 299, self.work, obstacles, 8, step=1), (1179, 741))
+        # 落在左侧亮度采样区上：向下吸附到最近左下位置，保持用户选择的大致x。
+        self.assertEqual(nearest_safe_position(100, 500, 464, 319, self.work, obstacles, 8, step=1), (100, 668))
+        # 拖出工作区右缘：吸附回可完全显示的最右位置。
+        self.assertEqual(nearest_safe_position(1600, 700, 464, 319, self.work, obstacles, 8, step=1), (1456, 700))
+
 
 def _stub_window(**overrides) -> CoachWindow:
     win = CoachWindow.__new__(CoachWindow)

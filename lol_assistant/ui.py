@@ -125,22 +125,25 @@ class CoachWindow:
         self.always_show = always_show
         self.persist_position = persist_position and not always_show
         self.position_file = Path(position_file)
+        loaded_position = None
         if position is None:
-            position = load_position(self.position_file) or DEFAULT_POSITION
+            loaded_position = load_position(self.position_file)
+            position = loaded_position or DEFAULT_POSITION
         self.pos = list(clamp_position(int(position[0]), int(position[1])))
         self.display_pos = list(self.pos)
         self.collapsed = False
         # 单屏宽面板：与完整竖面板分开的内容页和实测几何缓存。
         self._compact_tab = "offer"
         self._compact_scale = 1.0
-        self._compact_width = 1800
+        self._compact_width = 464
         self._compact_height = 268
         self._compact_work: tuple[int, int, int, int] = (0, 0, 1920, 1040)
         self._compact_obstacles: tuple[tuple[int, int, int, int], ...] = ()
         self._compact_monitor: Any = None
         self._compact_monitors: list[Any] = []
         self._compact_game_rect: tuple[int, int, int, int] | None = None
-        self._compact_position_set = False
+        # 配置文件里记住的落点视为用户选过的位置；首次运行才用默认左下安全区。
+        self._compact_position_set = loaded_position is not None
         self.visible = False
         self._last_rev = -1
         self._last_active = False
@@ -580,6 +583,14 @@ class CoachWindow:
             width = int(self._compact_width)
             height = max(56, int(self.surface.winfo_reqheight()) + 2)
             gap = self._compact_gap()
+            if self._drag is not None:
+                # 自由拖动期间即使OCR/选择状态刷新触发重排，也保持鼠标正在拖动的位置；
+                # 松手时才统一吸附到最近安全位置。
+                x, y = int(self.display_pos[0]), int(self.display_pos[1])
+                self._compact_height = height
+                self.root.geometry(f"{width}x{height}{_offset(x)}{_offset(y)}")
+                self.root.update_idletasks()
+                return
             x, y = int(self.display_pos[0]), int(self.display_pos[1])
             rect = (x, y, x + width, y + height)
             position_set = bool(getattr(self, "_compact_position_set", False))
@@ -642,28 +653,13 @@ class CoachWindow:
         nx = px + event.x_root - x0
         ny = py + event.y_root - y0
         if self._compact_mode():
-            width = max(1, int(self.root.winfo_width()))
             height = max(56, int(self.root.winfo_height()))
-            # 多屏时允许把同屏精简窗拖去另一块屏；到了另一块屏再恢复完整面板。
-            allow_leave = False
-            if len(self._compact_monitors) > 1:
-                hover_monitor = monitor_for_point(event.x_root, event.y_root, self._compact_monitors)
-                allow_leave = hover_monitor is not self._compact_monitor
-            if allow_leave:
-                nx, ny = fit_window_position(nx, ny, height)
-                self.pos = [nx, ny]
-                self.display_pos = [nx, ny]
-                self.root.geometry(f"{_offset(nx)}{_offset(ny)}")
-                return
-            # 同屏时实时拒绝会碰到 OCR/蓝按钮/亮度采样禁区的拖动位置；保持上一个合法点。
-            work = self._compact_work
-            cx = max(int(work[0]), min(int(work[2]) - width, int(nx)))
-            cy = max(int(work[1]), min(int(work[3]) - height, int(ny)))
-            if compact_rect_safe((cx, cy, cx + width, cy + height), work,
-                                 self._compact_obstacles, self._compact_gap()):
-                self.pos = [cx, cy]
-                self.display_pos = [cx, cy]
-                self.root.geometry(f"{_offset(cx)}{_offset(cy)}")
+            # 拖动中自由跟手：允许经过OCR/蓝按钮/亮度采样禁区，也允许拖去其他屏幕。
+            # 不在这里吸附或拒绝；松手时由 _drag_end 统一找最近合法落点。
+            nx, ny = fit_window_position(nx, ny, height)
+            self.pos = [nx, ny]
+            self.display_pos = [nx, ny]
+            self.root.geometry(f"{_offset(nx)}{_offset(ny)}")
             return
         # 允许跨屏拖动，但不要把标题栏拖到屏幕最上方之外而无法抓回。
         nx, ny = fit_window_position(nx, ny, max(56, self.root.winfo_height()))
@@ -672,19 +668,48 @@ class CoachWindow:
         self.root.geometry(f"{_offset(nx)}{_offset(ny)}")
 
     def _drag_end(self, _event=None) -> None:
-        moved = bool(self._drag and (self.display_pos[0], self.display_pos[1]) != (self._drag[2], self._drag[3]))
-        if moved and self._compact_mode():
-            self._compact_position_set = True
-        if self._drag and self.persist_position:
-            _, _, old_x, old_y = self._drag
-            if (self.display_pos[0], self.display_pos[1]) != (old_x, old_y):
-                ok = save_position(self.display_pos[0], self.display_pos[1], self.position_file)
-                if ok:
-                    self.logger.info("ui: position saved x=%s y=%s", self.display_pos[0], self.display_pos[1])
-                else:
-                    self.logger.warning("ui: position save failed")
+        drag = self._drag
+        if drag is None:
+            return
+        _, _, old_x, old_y = drag
+        moved = bool((self.display_pos[0], self.display_pos[1]) != (old_x, old_y))
+        was_compact = self._compact_mode()
         self._drag = None
         self._sync_screen_relation()
+        if moved and self._compact_mode():
+            # 松手后吸附：合法落点保持不动；落在禁区/越界处则移动到最近可放置点。
+            self._compact_position_set = True
+            if was_compact:
+                self._refresh_compact_metrics()
+                width = max(1, int(self.root.winfo_width()))
+                height = max(56, int(self.root.winfo_height()))
+                gap = self._compact_gap()
+                raw_x, raw_y = int(self.display_pos[0]), int(self.display_pos[1])
+                pos = nearest_safe_position(raw_x, raw_y, width, height, self._compact_work,
+                                            self._compact_obstacles, gap)
+                if pos is None:
+                    # 面板高度在拖动期间变化/屏幕刚变化时，回退到拖动开始前的合法位置附近。
+                    pos = nearest_safe_position(int(old_x), int(old_y), width, height, self._compact_work,
+                                                self._compact_obstacles, gap)
+                if pos is None:
+                    if not getattr(self, "_compact_layout_warned", False):
+                        self.logger.warning("ui: compact panel has no safe snap position work=%s size=%sx%s obstacles=%s",
+                                            self._compact_work, width, height, list(self._compact_obstacles))
+                        self._compact_layout_warned = True
+                    pos = (int(self._compact_work[0]), int(self._compact_work[1]))
+                x, y = int(pos[0]), int(pos[1])
+                self.pos = [x, y]
+                self.display_pos = [x, y]
+                self.root.geometry(f"{_offset(x)}{_offset(y)}")
+                self.root.update_idletasks()
+                if (x, y) != (raw_x, raw_y):
+                    self.logger.info("ui: compact snapped drop=(%s,%s) to=(%s,%s)", raw_x, raw_y, x, y)
+        if moved and self.persist_position and (self.display_pos[0], self.display_pos[1]) != (old_x, old_y):
+            ok = save_position(self.display_pos[0], self.display_pos[1], self.position_file)
+            if ok:
+                self.logger.info("ui: position saved x=%s y=%s", self.display_pos[0], self.display_pos[1])
+            else:
+                self.logger.warning("ui: position save failed")
 
     def _bind_drag(self, widget) -> None:
         widget.bind("<ButtonPress-1>", self._drag_start)
